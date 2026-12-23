@@ -502,14 +502,16 @@ fn effective_capacity(s: &PathSnapshot) -> f64 {
 }
 
 fn committed_usage(s: &PathSnapshot, cap: f64) -> f64 {
-    let active = s.active_streams() as f64;
     let measured = s.rx_mbps.max(s.tx_mbps);
-    let per_recent = (cap / (active + 1.0)).min(30.0);
+    // Reserve bandwidth per recently opened (not-yet-measured) stream using busy_streams
+    // rather than total active_streams so a burst of N concurrent opens genuinely consumes
+    // headroom and spills overflow to peer lanes instead of shrinking 1/(N+1) forever.
+    let per_recent = (cap / (s.busy_streams as f64 + 2.0)).min(35.0);
     measured + (s.recent_opens as f64) * per_recent
 }
 
 /// Unified symmetric score for any path (no mode switches, no hardcoded v4/v6 asymmetry):
-///   Score = (0.65 * Headroom + 0.35 * FairShare + UCB_ExploreBonus) / RTT^1.3
+///   Score = (0.65 * Headroom + 0.35 * FairShare + UCB_ExploreBonus * health) / RTT^1.3
 fn path_score(me: &PathSnapshot, peer: &PathSnapshot, now: Instant) -> (f64, bool) {
     let my_cap = effective_capacity(me);
     let my_usage = committed_usage(me, my_cap);
@@ -518,7 +520,9 @@ fn path_score(me: &PathSnapshot, peer: &PathSnapshot, now: Instant) -> (f64, boo
     let base_bw = 0.65 * headroom + 0.35 * fair_share;
 
     let mut explore_bonus = 0.0;
-    if me.active_streams() == 0 && me.health >= 0.80 {
+    // Allow UCB exploration whenever the path is not degraded by misses/loss/blackholes
+    // (health >= 0.60 tolerates normal cellular idle RTT jitter while excluding broken lanes).
+    if me.active_streams() == 0 && me.health >= 0.60 {
         let peer_cap = effective_capacity(peer);
         let peer_usage = committed_usage(peer, peer_cap);
         let peer_util = (peer_usage / peer_cap).clamp(0.0, 1.0);
@@ -540,7 +544,12 @@ fn path_score(me: &PathSnapshot, peer: &PathSnapshot, now: Instant) -> (f64, boo
     let effective_rtt = me.rtt_ms.max(10.0) + 1.5 * me.jitter_ms.max(0.0);
     let rtt_denom = effective_rtt.powf(RTT_EXPONENT);
     let health_weight = me.health.clamp(0.10, 1.0);
-    (((base_bw + explore_bonus) * health_weight) / rtt_denom, explore_bonus > 0.5)
+    // `base_bw` already scales linearly with `me.health` via `effective_capacity`;
+    // apply `health_weight` only to `explore_bonus` to avoid squaring health penalties.
+    (
+        (base_bw + explore_bonus * health_weight) / rtt_denom,
+        explore_bonus > 0.5,
+    )
 }
 
 /// Symmetric N-lane bandwidth-probing selector (zero hardcoded v4/v6 preference).
@@ -2900,5 +2909,38 @@ mod tests {
         let (chosen, backup, _) = decide_best_lanes(&lanes, now).unwrap();
         assert_eq!(chosen, 3, "highest probed headroom lane must win regardless of index");
         assert_eq!(backup, Some(4), "second highest headroom lane should be backup");
+    }
+
+    #[test]
+    fn burst_concurrent_streams_spill_to_peer_proportional_to_probed_capacity() {
+        let now = Instant::now();
+        // Observed DE asym-v4 + v6 state: v4 est=130M hp=0.94 rtt=350ms,
+        // v6 est=48M hp=0.76 rtt=428ms. A 6-stream burst must spill streams onto v6
+        // rather than starving v6 with squared health penalty and unbounded recent_opens.
+        let mut v4 = mk_snap(350.0, 0.0, 130.0, 0.94, 1.0, 0, 0, 0, Some(now));
+        let mut v6 = mk_snap(428.0, 0.0, 48.0, 0.76, 1.0, 0, 0, 0, Some(now));
+        let mut v4_picks = 0usize;
+        let mut v6_picks = 0usize;
+        for _ in 0..6 {
+            let dec = decide_dual_path(&v4, &v6, now);
+            match dec.chosen {
+                PathKind::V4 => {
+                    v4_picks += 1;
+                    v4.recent_opens += 1;
+                    v4.open_streams += 1;
+                }
+                PathKind::V6 => {
+                    v6_picks += 1;
+                    v6.recent_opens += 1;
+                    v6.open_streams += 1;
+                }
+            }
+        }
+        assert!(
+            v4_picks >= 3 && v6_picks >= 1,
+            "6-stream burst should split across v4 ({}) and v6 ({})",
+            v4_picks,
+            v6_picks
+        );
     }
 }
