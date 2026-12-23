@@ -184,7 +184,7 @@ impl UplinkLimiter {
 
             let brake_cd = (2.0 * rtt).clamp(0.75, 2.0);
             let expand_cd = (1.5 * rtt).clamp(0.35, 0.75);
-            let min_expand_active = (1.5 * rtt).clamp(0.50, 0.90);
+            let min_expand_active = (2.0 * rtt).clamp(0.55, 1.0);
 
             if is_severe && g.brake_cooldown_secs <= 0.0 {
                 g.brake_cooldown_secs = brake_cd;
