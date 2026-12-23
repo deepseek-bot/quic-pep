@@ -273,45 +273,47 @@ impl PathMetrics {
             self.ramp_progress = (self.ramp_progress + base_step * clean_traffic_boost).min(1.0);
         }
 
-        // Fast headroom-aware bandwidth estimator (BBR-style delivery + queueing feedback).
-        // Only adapt downward while traffic is actively flowing (inst_load >= 2M & busy >= 1)
-        // so a post-download EWMA drain tail never erases the path's true measured capacity.
-        if inst_load_mbps >= 2.0 {
+        // Fast headroom-aware downlink bandwidth estimator (BBR-style delivery + queueing feedback).
+        // Driven strictly by downlink (`rx_mbps`) so pure-upload cellular congestion (or asym-v4
+        // IPv6-routed uplink traffic) never overwrites or crushes a path's downlink capacity estimate.
+        if s.inst_rx_mbps >= 2.0 {
             self.last_measured_at = Some(s.now);
             let congested = s.black_holes > 0
                 || self.hb_misses > 0
                 || s.loss_rate > 0.02
                 || (queue_inflation > 0.22 && queue_delta_ms > 45.0);
 
-            if inst_load_mbps > self.est_bw_mbps {
-                // Immediately lift estimate when path proves higher delivery rate
-                self.est_bw_mbps = (0.35 * self.est_bw_mbps + 0.65 * inst_load_mbps)
+            if s.inst_rx_mbps > self.est_bw_mbps {
+                // Immediately lift estimate when path proves higher downlink delivery rate
+                self.est_bw_mbps = (0.35 * self.est_bw_mbps + 0.65 * s.inst_rx_mbps)
                     .min(MAX_BW_EST_MBPS);
             } else if congested && s.busy_streams >= 1 {
-                // Queue buildup or loss under active load -> converge onto true bottleneck capacity
+                // Queue buildup or loss under active downlink load -> converge onto true bottleneck capacity
                 let pull = if s.black_holes > 0 || s.loss_rate > 0.05 {
                     0.30
                 } else {
                     0.18
                 };
                 self.est_bw_mbps = ((1.0 - pull) * self.est_bw_mbps
-                    + pull * load_mbps.max(MIN_BW_EST_MBPS))
+                    + pull * self.rx_mbps.max(MIN_BW_EST_MBPS))
                 .max(MIN_BW_EST_MBPS);
             } else if s.busy_streams >= 1
-                && load_mbps >= self.est_bw_mbps * 0.65
+                && self.rx_mbps >= self.est_bw_mbps * 0.65
                 && queue_inflation < 0.10
                 && s.loss_rate < 0.01
             {
-                // Clean delivery approaching estimate with flat RTT -> probe remaining headroom upward
+                // Clean downlink delivery approaching estimate with flat RTT -> probe remaining headroom upward
                 let growth = (self.est_bw_mbps * 0.12 + 3.0) * dt;
                 self.est_bw_mbps = (self.est_bw_mbps + growth).min(MAX_BW_EST_MBPS);
-            } else if s.busy_streams >= 2 && load_mbps < self.est_bw_mbps * 0.80 {
-                // Multiple active streams plateauing below estimate -> gently tighten estimate
+            } else if s.busy_streams >= 2 && self.rx_mbps < self.est_bw_mbps * 0.80 {
+                // Multiple active downlink streams plateauing below estimate -> gently tighten estimate
                 let decay = 0.10 * dt.min(1.0);
                 self.est_bw_mbps = ((1.0 - decay) * self.est_bw_mbps
-                    + decay * load_mbps.max(MIN_BW_EST_MBPS))
+                    + decay * self.rx_mbps.max(MIN_BW_EST_MBPS))
                 .max(MIN_BW_EST_MBPS);
             }
+        } else if s.inst_tx_mbps >= 2.0 {
+            // Pure upload in progress: keep downlink `est_bw_mbps` intact.
         } else {
             // Stale idle path that was previously throttled low gently relaxes toward neutral prior;
             // likewise, a long-idle path carrying a stale benchmark peak (>60M) relaxes gently
@@ -1156,10 +1158,11 @@ async fn run_dual_stats_logger(state: Arc<SharedState>) {
                     let active =
                         m.rx_mbps >= 0.2 || m.tx_mbps >= 0.2 || open > 0 || m.ramp_progress < 0.999;
                     let s = format!(
-                        "UP rtt={:.0}ms(base={:.0}) rx={:.1}M est={:.0}M st={}/{} ramp={:.0}% hp={:.2}",
+                        "UP rtt={:.0}ms(base={:.0}) rx={:.1}M tx={:.1}M est={:.0}M st={}/{} ramp={:.0}% hp={:.2}",
                         m.rtt_ms,
                         m.base_rtt_ms,
                         m.rx_mbps,
+                        m.tx_mbps,
                         m.est_bw_mbps,
                         busy,
                         open,
@@ -1201,20 +1204,33 @@ async fn run_uplink_controller(state: Arc<SharedState>) {
             (g.v4.clone(), g.v6.clone())
         };
 
-        let delta_and_rtt = |ap: &Arc<ActivePath>| -> (f64, f64) {
+        let sample_path = |ap: &Arc<ActivePath>| -> (f64, f64, bool) {
             let cur_ms = ap.conn.rtt().as_secs_f64() * 1000.0;
-            let base_ms = ap.metrics.lock().unwrap().base_rtt_ms;
-            ((cur_ms - base_ms).max(0.0), (cur_ms / 1000.0).max(0.02))
+            let (base_ms, tx_mbps) = {
+                let m = ap.metrics.lock().unwrap();
+                (m.base_rtt_ms, m.tx_mbps)
+            };
+            let tx_active = tx_mbps >= 1.0 || ap.busy_streams.load(Ordering::Relaxed) > 0;
+            ((cur_ms - base_ms).max(0.0), (cur_ms / 1000.0).max(0.02), tx_active)
         };
 
+        // Only use `min(d4, d6)` when both paths carry live traffic (or both are idle).
+        // During a single-path upload, the idle peer only pings every 3s so its stale RTT
+        // must NOT mask real cellular uplink bufferbloat on the actively uploading path.
         let (shared_delta, max_delta, min_rtt_secs, dual_paths) = match (&v4_opt, &v6_opt) {
             (Some(a), Some(b)) => {
-                let (d4, r4) = delta_and_rtt(a);
-                let (d6, r6) = delta_and_rtt(b);
-                (d4.min(d6), d4.max(d6), r4.min(r6), true)
+                let (d4, r4, act4) = sample_path(a);
+                let (d6, r6, act6) = sample_path(b);
+                if act4 && !act6 {
+                    (d4, d4, r4, false)
+                } else if act6 && !act4 {
+                    (d6, d6, r6, false)
+                } else {
+                    (d4.min(d6), d4.max(d6), r4.min(r6), true)
+                }
             }
             (Some(a), None) | (None, Some(a)) => {
-                let (d, r) = delta_and_rtt(a);
+                let (d, r, _) = sample_path(a);
                 (d, d, r, false)
             }
             (None, None) => (0.0, 0.0, 0.25, false),
@@ -2615,6 +2631,51 @@ mod tests {
             m.est_bw_mbps < 120.0 && m.est_bw_mbps >= IDLE_HIGH_BW_ANCHOR_MBPS,
             "stale high est_bw should relax gently toward 60M anchor (got {:.1}M)",
             m.est_bw_mbps
+        );
+    }
+
+    #[test]
+    fn pure_upload_congestion_does_not_poison_downlink_est_bw() {
+        let start = Instant::now();
+        let mut m4 = PathMetrics::new_with_bw(330, 1.0, 85.0, start);
+        let mut m6 = PathMetrics::new_with_bw(325, 1.0, 26.0, start);
+
+        // Simulate 10s upload phase: v4 sees 9M uplink + 666ms RTT bloat; v6 sees 51M clean uplink.
+        for tick in 1..=20 {
+            let now = start + Duration::from_millis(tick * 500);
+            m4.update_telemetry(&TelemetrySample {
+                dt_secs: 0.5,
+                inst_rx_mbps: 0.1,
+                inst_tx_mbps: 9.0,
+                conn_rtt_ms: Some(666.0),
+                loss_rate: 0.01,
+                black_holes: 0,
+                busy_streams: 1,
+                ramp_secs: 120,
+                now,
+            });
+            m6.update_telemetry(&TelemetrySample {
+                dt_secs: 0.5,
+                inst_rx_mbps: 0.1,
+                inst_tx_mbps: 51.0,
+                conn_rtt_ms: Some(450.0),
+                loss_rate: 0.0,
+                black_holes: 0,
+                busy_streams: 1,
+                ramp_secs: 120,
+                now,
+            });
+        }
+
+        assert!(
+            (m4.est_bw_mbps - 85.0).abs() < 0.1,
+            "upload bloat must not crush v4 downlink est_bw (got {:.1}M)",
+            m4.est_bw_mbps
+        );
+        assert!(
+            (m6.est_bw_mbps - 26.0).abs() < 0.1,
+            "pure upload must not inflate v6 downlink est_bw (got {:.1}M)",
+            m6.est_bw_mbps
         );
     }
 }

@@ -3,7 +3,7 @@ use bytes::{Bytes, BytesMut};
 use quinn::{Connection, RecvStream, SendStream, VarInt};
 use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex as StdMutex, OnceLock};
+use std::sync::{Arc, Mutex as StdMutex, OnceLock, Weak};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::mpsc;
@@ -30,6 +30,20 @@ const MAX_SIBLING_LOSS_RATE: f64 = 0.15;
 const PATH_CHANNEL_CAP: usize = 4;
 const SEC_RETRY_INTERVAL_SECS: u64 = 2;
 const MAX_VIRTUAL_BACKLOG_MS: u64 = 800;
+
+/// Activity window for counting truly concurrent bulk streams on the server.
+/// Idle HTTP/1.1 or HTTP/2 keep-alive connections (even if they previously transferred
+/// >256 KiB or still exchange tiny pings) stop counting as active bulk streams after
+/// `BULK_IDLE_MS`, preventing them from permanently locking out single-flow striping.
+const BULK_WINDOW_MS: u64 = 500;
+const BULK_WINDOW_MIN_BYTES: usize = 64 * 1024;
+const BULK_IDLE_MS: u64 = 1500;
+
+fn mono_ms() -> u64 {
+    static EPOCH: OnceLock<Instant> = OnceLock::new();
+    let base = *EPOCH.get_or_init(Instant::now);
+    Instant::now().saturating_duration_since(base).as_millis() as u64
+}
 
 /// Tunable RTT-gap threshold for opening secondary-path striping on a single flow.
 /// Defaults to 50ms (merges paths when RTTs are close, e.g. evening peak, while
@@ -533,7 +547,13 @@ impl ServerPathStats {
             g.last_sample = now;
 
             let rtt_ms = (s.path.rtt.as_secs_f64() * 1000.0).clamp(1.0, 2000.0);
-            g.last_rtt_ms = 0.7 * g.last_rtt_ms + 0.3 * rtt_ms;
+            if dt >= 2.0 {
+                // Stale idle path: adopt quinn's live smoothed RTT immediately so a
+                // prior upload RTT spike does not linger and block striping's 50ms check.
+                g.last_rtt_ms = rtt_ms;
+            } else {
+                g.last_rtt_ms = 0.7 * g.last_rtt_ms + 0.3 * rtt_ms;
+            }
             g.last_cwnd = s.path.cwnd.max(32 * 1024);
 
             let inst_bps = (d_tx as f64 * 8.0) / dt;
@@ -577,47 +597,88 @@ pub struct GroupPeer {
     pub stats: Arc<ServerPathStats>,
 }
 
-pub struct ActiveBulkGuard {
-    counter: Arc<AtomicUsize>,
+pub struct BulkActivityHandle {
+    last_active_ms: Arc<AtomicU64>,
+    win_start: Instant,
+    win_bytes: usize,
 }
 
-impl Drop for ActiveBulkGuard {
-    fn drop(&mut self) {
-        self.counter.fetch_sub(1, Ordering::Relaxed);
+impl BulkActivityHandle {
+    fn new(last_active_ms: Arc<AtomicU64>) -> Self {
+        Self {
+            last_active_ms,
+            win_start: Instant::now(),
+            win_bytes: 0,
+        }
+    }
+
+    /// Record newly delivered downlink bytes. Only refreshes the activity timestamp when
+    /// sustained throughput crosses `BULK_WINDOW_MIN_BYTES` (64 KiB) within `BULK_WINDOW_MS`
+    /// (500ms, ~1 Mbps), so idle keep-alive pings never masquerade as active bulk downloads.
+    pub fn record_bytes(&mut self, len: usize) {
+        let now = Instant::now();
+        if now.duration_since(self.win_start) >= Duration::from_millis(BULK_WINDOW_MS) {
+            self.win_start = now;
+            self.win_bytes = 0;
+        }
+        self.win_bytes += len;
+        if self.win_bytes >= BULK_WINDOW_MIN_BYTES {
+            self.last_active_ms.store(mono_ms(), Ordering::Relaxed);
+            self.win_start = now;
+            self.win_bytes = 0;
+        }
+    }
+
+    #[cfg(test)]
+    fn set_last_active_ms(&self, ms: u64) {
+        self.last_active_ms.store(ms, Ordering::Relaxed);
     }
 }
 
 pub struct GroupRegistry {
     groups: StdMutex<HashMap<[u8; GROUP_ID_LEN], Vec<GroupPeer>>>,
-    bulk_counts: StdMutex<HashMap<[u8; GROUP_ID_LEN], Arc<AtomicUsize>>>,
+    bulk_streams: StdMutex<HashMap<[u8; GROUP_ID_LEN], Vec<Weak<AtomicU64>>>>,
 }
 
 impl GroupRegistry {
     pub fn new() -> Self {
         Self {
             groups: StdMutex::new(HashMap::new()),
-            bulk_counts: StdMutex::new(HashMap::new()),
+            bulk_streams: StdMutex::new(HashMap::new()),
         }
     }
 
-    /// Mark a stream as an active bulk transfer (>256 KiB) within its group.
-    /// Automatically decrements when dropped (EOF or error).
-    pub fn enter_bulk(&self, group_id: [u8; GROUP_ID_LEN]) -> ActiveBulkGuard {
-        let counter = {
-            let mut map = self.bulk_counts.lock().unwrap();
-            map.entry(group_id)
-                .or_insert_with(|| Arc::new(AtomicUsize::new(0)))
-                .clone()
-        };
-        counter.fetch_add(1, Ordering::Relaxed);
-        ActiveBulkGuard { counter }
+    /// Register a stream as a bulk transfer (>256 KiB) within its group.
+    /// Counts as active only while delivering sustained downlink bytes (within `BULK_IDLE_MS`),
+    /// and automatically unregisters when dropped (EOF or error).
+    pub fn enter_bulk(&self, group_id: [u8; GROUP_ID_LEN]) -> BulkActivityHandle {
+        let ts = Arc::new(AtomicU64::new(mono_ms()));
+        {
+            let mut map = self.bulk_streams.lock().unwrap();
+            let list = map.entry(group_id).or_default();
+            list.retain(|w| w.strong_count() > 0);
+            list.push(Arc::downgrade(&ts));
+        }
+        BulkActivityHandle::new(ts)
     }
 
-    /// Number of currently active bulk streams (>256 KiB) in this group.
+    /// Number of currently active bulk streams (>256 KiB and delivering bytes recently) in this group.
     pub fn active_bulk_count(&self, group_id: [u8; GROUP_ID_LEN]) -> usize {
-        let map = self.bulk_counts.lock().unwrap();
-        map.get(&group_id)
-            .map_or(0, |c| c.load(Ordering::Relaxed))
+        self.active_bulk_count_at(group_id, mono_ms())
+    }
+
+    fn active_bulk_count_at(&self, group_id: [u8; GROUP_ID_LEN], now_ms: u64) -> usize {
+        let mut map = self.bulk_streams.lock().unwrap();
+        let Some(list) = map.get_mut(&group_id) else {
+            return 0;
+        };
+        list.retain(|w| w.strong_count() > 0);
+        list.iter()
+            .filter(|w| {
+                w.upgrade()
+                    .map_or(false, |a| now_ms.saturating_sub(a.load(Ordering::Relaxed)) <= BULK_IDLE_MS)
+            })
+            .count()
     }
 
     pub fn register(&self, group_id: [u8; GROUP_ID_LEN], conn: Connection) -> Arc<ServerPathStats> {
@@ -642,9 +703,12 @@ impl GroupRegistry {
             if list.is_empty() {
                 map.remove(&group_id);
                 drop(map);
-                let mut bc = self.bulk_counts.lock().unwrap();
-                if bc.get(&group_id).map_or(false, |c| c.load(Ordering::Relaxed) == 0) {
-                    bc.remove(&group_id);
+                let mut bs = self.bulk_streams.lock().unwrap();
+                if let Some(streams) = bs.get_mut(&group_id) {
+                    streams.retain(|w| w.strong_count() > 0);
+                    if streams.is_empty() {
+                        bs.remove(&group_id);
+                    }
                 }
             }
         }
@@ -730,7 +794,7 @@ pub async fn relay_bidi_mp_server(
         }
         let mut sec: Option<SecHandle> = None;
         let mut last_sec_try: Option<Instant> = None;
-        let mut bulk_guard: Option<ActiveBulkGuard> = None;
+        let mut bulk_handle: Option<BulkActivityHandle> = None;
 
         let mut buf = BytesMut::with_capacity(COPY_BUF_SIZE);
         let mut seq: u64 = 0;
@@ -750,9 +814,11 @@ pub async fn relay_bidi_mp_server(
                     let len = chunk.len();
                     total_bytes += len;
 
-                    if bulk_guard.is_none() && total_bytes >= STRIPE_ACTIVATE_BYTES {
+                    if let Some(ref mut bh) = bulk_handle {
+                        bh.record_bytes(len);
+                    } else if total_bytes >= STRIPE_ACTIVATE_BYTES {
                         if let Some(gid) = group_id {
-                            bulk_guard = Some(registry.enter_bulk(gid));
+                            bulk_handle = Some(registry.enter_bulk(gid));
                         }
                     }
 
@@ -815,6 +881,10 @@ pub async fn relay_bidi_mp_server(
                                                 task,
                                                 unhealthy_since: None,
                                             });
+                                            eprintln!(
+                                                "INFO mp-stripe opened secondary (uid={} p_rtt={:.0}ms s_rtt={:.0}ms diff={:.0}ms)",
+                                                uid, ps.rtt_ms, ss.rtt_ms, rtt_diff
+                                            );
                                         }
                                     }
                                 }
@@ -845,6 +915,21 @@ pub async fn relay_bidi_mp_server(
                         };
 
                         if drop_sec {
+                            let reason = if conn_closed {
+                                "sibling_closed"
+                            } else if !single_bulk {
+                                "multi_bulk_yield"
+                            } else {
+                                "unhealthy"
+                            };
+                            eprintln!(
+                                "INFO mp-stripe dropped secondary (uid={} reason={} p_rtt={:.0}ms s_rtt={:.0}ms loss={:.1}%)",
+                                uid,
+                                reason,
+                                ps.rtt_ms,
+                                ss.rtt_ms,
+                                ss.loss_rate * 100.0
+                            );
                             // Gracefully drop unhealthy secondary and finish on primary
                             if let Some(old) = sec.take() {
                                 drop(old.tx);
@@ -1031,16 +1116,32 @@ mod tests {
     }
 
     #[test]
-    fn group_registry_tracks_active_bulk_streams_raii() {
+    fn group_registry_tracks_active_bulk_streams_and_ignores_idle_keepalive() {
         let reg = GroupRegistry::new();
         let gid = [7u8; GROUP_ID_LEN];
         assert_eq!(reg.active_bulk_count(gid), 0);
-        let g1 = reg.enter_bulk(gid);
+        let mut g1 = reg.enter_bulk(gid);
         assert_eq!(reg.active_bulk_count(gid), 1);
         {
             let _g2 = reg.enter_bulk(gid);
             assert_eq!(reg.active_bulk_count(gid), 2);
         }
+        assert_eq!(reg.active_bulk_count(gid), 1);
+
+        // Simulate idle HTTP/1.1 or HTTP/2 keep-alive socket that previously transferred >256 KiB
+        // and only receives tiny 128-byte keep-alive pings: must age out after BULK_IDLE_MS
+        // and NOT lock out a fresh single-thread bulk transfer.
+        let past = mono_ms().saturating_sub(BULK_IDLE_MS + 500);
+        g1.set_last_active_ms(past);
+        g1.record_bytes(128);
+        assert_eq!(
+            reg.active_bulk_count(gid),
+            0,
+            "idle keep-alive stream with tiny pings must not count as active bulk"
+        );
+
+        // Sustained bulk traffic (>=64 KiB) immediately marks it active again
+        g1.record_bytes(BULK_WINDOW_MIN_BYTES);
         assert_eq!(reg.active_bulk_count(gid), 1);
         drop(g1);
         assert_eq!(reg.active_bulk_count(gid), 0);

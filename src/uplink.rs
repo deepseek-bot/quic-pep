@@ -20,9 +20,9 @@ const WARMUP_GRACE_SECS: f64 = 0.75;
 const CLEAN_SHARED_DELTA_MS: f64 = 90.0;
 const CLEAN_DUAL_MAX_DELTA_MS: f64 = 260.0;
 const MODERATE_SHARED_DELTA_MS: f64 = 160.0;
-const MODERATE_DUAL_MAX_DELTA_MS: f64 = 480.0;
+const MODERATE_DUAL_MAX_DELTA_MS: f64 = 360.0;
 const SEVERE_SHARED_DELTA_MS: f64 = 420.0;
-const SEVERE_DUAL_MAX_DELTA_MS: f64 = 850.0;
+const SEVERE_DUAL_MAX_DELTA_MS: f64 = 600.0;
 const DRAINING_DROP_MS: f64 = 15.0;
 
 const EXPAND_UTIL_RATIO: f64 = 0.55;
@@ -38,6 +38,7 @@ struct BucketState {
     brake_cooldown_secs: f64,
     expand_cooldown_secs: f64,
     last_eval_shared_delta_ms: f64,
+    last_eval_max_delta_ms: f64,
 }
 
 pub struct UplinkLimiter {
@@ -60,6 +61,7 @@ impl UplinkLimiter {
                 brake_cooldown_secs: 0.0,
                 expand_cooldown_secs: 0.0,
                 last_eval_shared_delta_ms: 0.0,
+                last_eval_max_delta_ms: 0.0,
             }),
         }
     }
@@ -180,7 +182,11 @@ impl UplinkLimiter {
             // Derivative anti-windup: if the queue is already visibly draining since the
             // last brake/evaluation, hold steady in the moderate zone instead of crashing
             // down to the floor while waiting for the cellular RLC buffer to empty.
-            let is_draining = shared_delta_ms + DRAINING_DROP_MS < g.last_eval_shared_delta_ms;
+            let is_draining = if shared_delta_ms >= MODERATE_SHARED_DELTA_MS {
+                shared_delta_ms + DRAINING_DROP_MS < g.last_eval_shared_delta_ms
+            } else {
+                max_delta_ms + DRAINING_DROP_MS < g.last_eval_max_delta_ms
+            };
 
             let brake_cd = (2.0 * rtt).clamp(0.75, 2.0);
             let expand_cd = (1.5 * rtt).clamp(0.35, 0.75);
@@ -190,6 +196,7 @@ impl UplinkLimiter {
                 g.brake_cooldown_secs = brake_cd;
                 g.expand_cooldown_secs = brake_cd;
                 g.last_eval_shared_delta_ms = shared_delta_ms;
+                g.last_eval_max_delta_ms = max_delta_ms;
                 (cur * 0.70).max(UPLINK_MIN_BPS as f64)
             } else if is_moderate
                 && !is_draining
@@ -199,6 +206,7 @@ impl UplinkLimiter {
                 g.brake_cooldown_secs = brake_cd;
                 g.expand_cooldown_secs = brake_cd;
                 g.last_eval_shared_delta_ms = shared_delta_ms;
+                g.last_eval_max_delta_ms = max_delta_ms;
                 (cur * 0.85).max(UPLINK_MIN_BPS as f64)
             } else if is_clean
                 && g.active_secs >= min_expand_active
@@ -208,11 +216,13 @@ impl UplinkLimiter {
             {
                 g.expand_cooldown_secs = expand_cd;
                 g.last_eval_shared_delta_ms = shared_delta_ms;
+                g.last_eval_max_delta_ms = max_delta_ms;
                 (cur * 1.25 + 4_000_000.0).min(UPLINK_MAX_BPS as f64)
             } else {
                 if g.brake_cooldown_secs <= 0.0 {
                     // Track draining progress when holding steady
                     g.last_eval_shared_delta_ms = shared_delta_ms;
+                    g.last_eval_max_delta_ms = max_delta_ms;
                 }
                 cur
             }
@@ -220,6 +230,7 @@ impl UplinkLimiter {
             g.active_secs = 0.0;
             g.idle_secs += dt_secs;
             g.last_eval_shared_delta_ms = shared_delta_ms;
+            g.last_eval_max_delta_ms = max_delta_ms;
             if g.idle_secs >= 5.0 && cur < UPLINK_INITIAL_BPS as f64 {
                 (cur + 6_000_000.0 * dt_secs).min(UPLINK_INITIAL_BPS as f64)
             } else if g.idle_secs >= 15.0 && cur > UPLINK_INITIAL_BPS as f64 {
@@ -371,6 +382,24 @@ mod tests {
             (lim.current_rate_mbps() - 20.0).abs() < 0.5,
             "should relax back down to 20M after extended idle, got {:.1}M",
             lim.current_rate_mbps()
+        );
+    }
+
+    #[test]
+    fn dual_path_single_leg_severe_bloat_brakes_before_1s_rtt() {
+        let lim = UplinkLimiter::new();
+        // Warm up and expand once
+        for _ in 0..5 {
+            lim.apply_control(0.25, 0.30, 19_000_000.0, 20.0, 50.0, true);
+        }
+        let peak = lim.current_rate_mbps();
+        // One leg spikes +650ms while idle peer shows +120ms -> must trigger severe brake
+        let after = lim.apply_control(0.25, 0.30, 25_000_000.0, 120.0, 650.0, true);
+        assert!(
+            after < peak * 0.75,
+            "single-leg +650ms bloat in dual mode must brake immediately: peak={:.1} after={:.1}",
+            peak,
+            after
         );
     }
 }
