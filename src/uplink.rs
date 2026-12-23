@@ -8,10 +8,10 @@ use std::time::{Duration, Instant};
 /// while auto-expanding on high-speed links (e.g. Gigabit fiber) with zero static
 /// speed configuration.
 pub const UPLINK_INITIAL_BPS: u64 = 20_000_000;
-pub const UPLINK_MIN_BPS: u64 = 8_000_000;
+pub const UPLINK_MIN_BPS: u64 = 2_000_000;
 pub const UPLINK_MAX_BPS: u64 = 500_000_000;
 
-const ACTIVE_TX_THRESHOLD_BPS: f64 = 4_000_000.0;
+const ACTIVE_TX_THRESHOLD_BPS: f64 = 2_000_000.0;
 const WARMUP_GRACE_SECS: f64 = 0.75;
 
 // Separate normal 5G cellular scheduling jitter (+50..110ms) from true uplink

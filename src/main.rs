@@ -78,6 +78,10 @@ enum Cmd {
         asym_v4: bool,
         #[arg(long, default_value_t = false)]
         stripe: bool,
+        #[arg(long, default_value_t = 1)]
+        v4_conns: usize,
+        #[arg(long, default_value_t = 1)]
+        v6_conns: usize,
     },
 }
 
@@ -123,6 +127,8 @@ async fn main() -> Result<()> {
             obfs,
             asym_v4,
             stripe,
+            v4_conns,
+            v6_conns,
         } => {
             client::check_path_exists(&psk_file)?;
             let client_mode = match mode {
@@ -148,6 +154,8 @@ async fn main() -> Result<()> {
                 obfs,
                 asym_v4,
                 stripe,
+                v4_conns: v4_conns.clamp(1, 6),
+                v6_conns: v6_conns.clamp(1, 6),
             })
             .await
         }

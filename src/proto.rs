@@ -70,14 +70,15 @@ pub fn ct_eq(a: &[u8], b: &[u8]) -> bool {
 /// Server-side transport config: 1 MiB initial_window + 32 MiB send_window for fast
 /// high-RTT downlink ramp and full multi-stream aggregation.
 pub fn build_transport_config() -> Arc<TransportConfig> {
-    build_transport_config_inner(1372, 1024 * 1024, 32 * 1024 * 1024)
+    build_transport_config_inner(1372, 1024 * 1024, 32 * 1024 * 1024, 32 * 1024 * 1024)
 }
 
 /// Client-side transport config: 256 KiB initial_window + 4 MiB send_window keeps router
 /// RAM and WAN uplink queues shallow (paired with dynamic delay-based `UplinkLimiter`),
-/// while preserving full 32 MiB / 8 MiB receive windows for 250+ Mbps downloads.
+/// while 24 MiB / 8 MiB receive windows per lane sustain 500+ Mbps per lane and stay
+/// well within 512 MB router RAM even with 4-6 concurrent pooled QUIC tunnels.
 pub fn build_client_transport_config() -> Arc<TransportConfig> {
-    build_transport_config_inner(1372, 256 * 1024, 4 * 1024 * 1024)
+    build_transport_config_inner(1372, 256 * 1024, 4 * 1024 * 1024, 24 * 1024 * 1024)
 }
 
 /// Asymmetric IPv4 (IPv6-Up + 16B PEPA header, IPv4-Down) client transport config:
@@ -85,23 +86,24 @@ pub fn build_client_transport_config() -> Arc<TransportConfig> {
 /// upper_bound=1372 (hits exact 1400B 5G IPv4 PMTU on downstream with zero overhead;
 /// IPv6 upstream = 1372 + 16 + 48 = 1436 <= 1440 5G IPv6 MTU).
 pub fn build_asym_transport_config() -> Arc<TransportConfig> {
-    build_transport_config_inner(1372, 256 * 1024, 4 * 1024 * 1024)
+    build_transport_config_inner(1372, 256 * 1024, 4 * 1024 * 1024, 24 * 1024 * 1024)
 }
 
 fn build_transport_config_inner(
     mtu_upper: u16,
     initial_window: u64,
     send_window: u64,
+    receive_window: u32,
 ) -> Arc<TransportConfig> {
     let mut cfg = TransportConfig::default();
     let mut bbr = BbrConfig::default();
     bbr.initial_window(initial_window);
     cfg.congestion_controller_factory(Arc::new(bbr));
     // With quinn-proto Assembler MAX_CHUNKS patched to 4096, an 8 MiB per-stream
-    // window raises single-stream BDP ceiling to ~200-230 Mbps @ 285-330ms RTT
-    // while keeping worst-case loss gaps well within 4096.
+    // window per lane gives ~200+ Mbps per lane and 24-40 MiB aggregate window when
+    // striped across a multi-lane pool, while keeping loss gaps within 4096 chunks.
     cfg.stream_receive_window(VarInt::from_u32(8 * 1024 * 1024));
-    cfg.receive_window(VarInt::from_u32(32 * 1024 * 1024));
+    cfg.receive_window(VarInt::from_u32(receive_window));
     cfg.send_window(send_window);
     cfg.max_concurrent_bidi_streams(VarInt::from_u32(1024));
     cfg.max_concurrent_uni_streams(VarInt::from_u32(256));
