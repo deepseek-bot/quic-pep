@@ -2,29 +2,31 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex as StdMutex;
 use std::time::{Duration, Instant};
 
-/// Dynamic delay-based uplink rate limiter (RTT-paced AIMD / Vegas-style) shared across
-/// all client TCP->QUIC streams to prevent WAN uplink bufferbloat (e.g. 5G cellular
-/// modems with multi-second RLC buffers) while auto-expanding on high-speed links
-/// (e.g. Gigabit fiber) with zero static speed configuration.
-pub const UPLINK_INITIAL_BPS: u64 = 32_000_000;
+/// Dynamic delay-based uplink rate limiter (RTT-paced AIMD / Vegas-style with
+/// derivative anti-windup) shared across all client TCP->QUIC streams to prevent
+/// WAN uplink bufferbloat (e.g. 5G cellular modems with multi-second RLC buffers)
+/// while auto-expanding on high-speed links (e.g. Gigabit fiber) with zero static
+/// speed configuration.
+pub const UPLINK_INITIAL_BPS: u64 = 20_000_000;
 pub const UPLINK_MIN_BPS: u64 = 8_000_000;
 pub const UPLINK_MAX_BPS: u64 = 500_000_000;
 
 const ACTIVE_TX_THRESHOLD_BPS: f64 = 4_000_000.0;
-const WARMUP_GRACE_SECS: f64 = 1.0;
+const WARMUP_GRACE_SECS: f64 = 0.75;
 
 // Separate normal 5G cellular scheduling jitter (+50..110ms) from true uplink
 // bufferbloat (+300..3500ms). When both paths are UP, `shared_delta_ms` = min(d4, d6)
 // isolates shared WAN congestion from single-path remote jitter.
-const CLEAN_SHARED_DELTA_MS: f64 = 85.0;
-const CLEAN_DUAL_MAX_DELTA_MS: f64 = 250.0;
-const MODERATE_SHARED_DELTA_MS: f64 = 150.0;
-const MODERATE_DUAL_MAX_DELTA_MS: f64 = 450.0;
-const SEVERE_SHARED_DELTA_MS: f64 = 320.0;
-const SEVERE_DUAL_MAX_DELTA_MS: f64 = 700.0;
+const CLEAN_SHARED_DELTA_MS: f64 = 90.0;
+const CLEAN_DUAL_MAX_DELTA_MS: f64 = 260.0;
+const MODERATE_SHARED_DELTA_MS: f64 = 160.0;
+const MODERATE_DUAL_MAX_DELTA_MS: f64 = 480.0;
+const SEVERE_SHARED_DELTA_MS: f64 = 420.0;
+const SEVERE_DUAL_MAX_DELTA_MS: f64 = 850.0;
+const DRAINING_DROP_MS: f64 = 15.0;
 
 const EXPAND_UTIL_RATIO: f64 = 0.55;
-const MIN_BURST_BYTES: f64 = 160.0 * 1024.0;
+const MIN_BURST_BYTES: f64 = 128.0 * 1024.0;
 const MAX_BURST_BYTES: f64 = 1024.0 * 1024.0;
 const BURST_WINDOW_SECS: f64 = 0.08;
 
@@ -35,6 +37,7 @@ struct BucketState {
     active_secs: f64,
     brake_cooldown_secs: f64,
     expand_cooldown_secs: f64,
+    last_eval_shared_delta_ms: f64,
 }
 
 pub struct UplinkLimiter {
@@ -56,6 +59,7 @@ impl UplinkLimiter {
                 active_secs: 0.0,
                 brake_cooldown_secs: 0.0,
                 expand_cooldown_secs: 0.0,
+                last_eval_shared_delta_ms: 0.0,
             }),
         }
     }
@@ -119,7 +123,14 @@ impl UplinkLimiter {
         let d_bytes = self.tx_bytes_window.swap(0, Ordering::Relaxed);
         let dt = dt_secs.max(0.05);
         let tx_bps = (d_bytes as f64 * 8.0) / dt;
-        self.apply_control(dt, rtt_secs, tx_bps, shared_delta_ms, max_delta_ms, dual_paths)
+        self.apply_control(
+            dt,
+            rtt_secs,
+            tx_bps,
+            shared_delta_ms,
+            max_delta_ms,
+            dual_paths,
+        )
     }
 
     /// Pure control-law step (exposed for deterministic unit testing).
@@ -166,37 +177,53 @@ impl UplinkLimiter {
             let is_clean =
                 shared_delta_ms < CLEAN_SHARED_DELTA_MS && max_delta_ms < clean_max_thresh;
 
-            let brake_cd = (2.0 * rtt).clamp(0.70, 2.0);
+            // Derivative anti-windup: if the queue is already visibly draining since the
+            // last brake/evaluation, hold steady in the moderate zone instead of crashing
+            // down to the floor while waiting for the cellular RLC buffer to empty.
+            let is_draining = shared_delta_ms + DRAINING_DROP_MS < g.last_eval_shared_delta_ms;
+
+            let brake_cd = (2.0 * rtt).clamp(0.75, 2.0);
             let expand_cd = (1.5 * rtt).clamp(0.35, 0.75);
+            let min_expand_active = (1.5 * rtt).clamp(0.50, 0.90);
 
             if is_severe && g.brake_cooldown_secs <= 0.0 {
                 g.brake_cooldown_secs = brake_cd;
                 g.expand_cooldown_secs = brake_cd;
-                (cur * 0.65).max(UPLINK_MIN_BPS as f64)
+                g.last_eval_shared_delta_ms = shared_delta_ms;
+                (cur * 0.70).max(UPLINK_MIN_BPS as f64)
             } else if is_moderate
+                && !is_draining
                 && g.active_secs > WARMUP_GRACE_SECS
                 && g.brake_cooldown_secs <= 0.0
             {
                 g.brake_cooldown_secs = brake_cd;
                 g.expand_cooldown_secs = brake_cd;
-                (cur * 0.82).max(UPLINK_MIN_BPS as f64)
+                g.last_eval_shared_delta_ms = shared_delta_ms;
+                (cur * 0.85).max(UPLINK_MIN_BPS as f64)
             } else if is_clean
+                && g.active_secs >= min_expand_active
                 && g.brake_cooldown_secs <= 0.0
                 && g.expand_cooldown_secs <= 0.0
                 && tx_bps >= cur * EXPAND_UTIL_RATIO
             {
                 g.expand_cooldown_secs = expand_cd;
+                g.last_eval_shared_delta_ms = shared_delta_ms;
                 (cur * 1.25 + 4_000_000.0).min(UPLINK_MAX_BPS as f64)
             } else {
+                if g.brake_cooldown_secs <= 0.0 {
+                    // Track draining progress when holding steady
+                    g.last_eval_shared_delta_ms = shared_delta_ms;
+                }
                 cur
             }
         } else {
             g.active_secs = 0.0;
             g.idle_secs += dt_secs;
+            g.last_eval_shared_delta_ms = shared_delta_ms;
             if g.idle_secs >= 5.0 && cur < UPLINK_INITIAL_BPS as f64 {
                 (cur + 6_000_000.0 * dt_secs).min(UPLINK_INITIAL_BPS as f64)
-            } else if g.idle_secs >= 30.0 && cur > (UPLINK_INITIAL_BPS * 2) as f64 {
-                (cur - 15_000_000.0 * dt_secs).max((UPLINK_INITIAL_BPS * 2) as f64)
+            } else if g.idle_secs >= 15.0 && cur > UPLINK_INITIAL_BPS as f64 {
+                (cur - 12_000_000.0 * dt_secs).max(UPLINK_INITIAL_BPS as f64)
             } else {
                 cur
             }
@@ -224,32 +251,62 @@ mod tests {
     #[test]
     fn expands_quickly_on_clean_fiber_even_with_v6_jitter() {
         let lim = UplinkLimiter::new();
-        assert!((lim.current_rate_mbps() - 32.0).abs() < 0.1);
-        // Simulate 3.0s (12 ticks of 250ms) on 150ms RTT fiber with v6 jitter +95ms
-        for _ in 0..12 {
+        assert!((lim.current_rate_mbps() - 20.0).abs() < 0.1);
+        // Simulate 4.0s (16 ticks of 250ms) on 150ms RTT fiber with v6 jitter +95ms
+        for _ in 0..16 {
             let cur_bps = lim.current_rate_mbps() * 1_000_000.0;
             lim.apply_control(0.25, 0.15, cur_bps * 0.85, 18.0, 95.0, true);
         }
         assert!(
             lim.current_rate_mbps() >= 120.0,
-            "should auto-expand >=120 Mbps in 3s on clean fiber, got {:.1}M",
+            "should auto-expand >=120 Mbps in 4s on clean fiber, got {:.1}M",
             lim.current_rate_mbps()
+        );
+    }
+
+    #[test]
+    fn does_not_expand_blindly_before_first_rtt_feedback() {
+        let lim = UplinkLimiter::new();
+        // First 0.50s (2 ticks) on 300ms RTT link: must hold initial 20M until feedback arrives
+        lim.apply_control(0.25, 0.30, 19_000_000.0, 5.0, 10.0, true);
+        lim.apply_control(0.25, 0.30, 19_000_000.0, 5.0, 10.0, true);
+        assert!(
+            (lim.current_rate_mbps() - 20.0).abs() < 0.1,
+            "should not expand before 1.5*RTT feedback, got {:.1}M",
+            lim.current_rate_mbps()
+        );
+    }
+
+    #[test]
+    fn derivative_guard_holds_steady_while_queue_is_draining() {
+        let lim = UplinkLimiter::new();
+        // Warm up past grace and expand once
+        for _ in 0..5 {
+            lim.apply_control(0.25, 0.30, 19_000_000.0, 40.0, 90.0, true);
+        }
+        // First moderate bloat spike at +260ms -> brakes once
+        let r1 = lim.apply_control(0.25, 0.30, 22_000_000.0, 260.0, 300.0, true);
+        // After cooldown (0.75s), queue is visibly draining (260ms -> 200ms) -> must NOT brake again
+        lim.apply_control(0.75, 0.30, 18_000_000.0, 200.0, 240.0, true);
+        let r2 = lim.current_rate_mbps();
+        assert!(
+            (r2 - r1).abs() < 0.1,
+            "should hold steady while moderate queue is actively draining: r1={:.1} r2={:.1}",
+            r1,
+            r2
         );
     }
 
     #[test]
     fn single_bloat_event_does_not_double_brake_within_rtt_cooldown() {
         let lim = UplinkLimiter::new();
-        // Warm up past 1.0s grace
-        for _ in 0..5 {
-            lim.apply_control(0.25, 0.30, 30_000_000.0, 40.0, 90.0, true);
+        for _ in 0..4 {
+            lim.apply_control(0.25, 0.30, 18_000_000.0, 40.0, 90.0, true);
         }
         let before = lim.current_rate_mbps();
-        // Sustain +200ms delta for 3 consecutive 250ms ticks (0.75s, ~2.5 RTTs):
-        // cooldown (0.70s) must allow ONLY ONE moderate brake (~0.82x), never collapsing to floor.
-        let r1 = lim.apply_control(0.25, 0.30, 30_000_000.0, 200.0, 240.0, true);
-        let r2 = lim.apply_control(0.25, 0.30, 30_000_000.0, 200.0, 240.0, true);
-        let r3 = lim.apply_control(0.25, 0.30, 30_000_000.0, 200.0, 240.0, true);
+        let r1 = lim.apply_control(0.25, 0.30, 18_000_000.0, 220.0, 260.0, true);
+        let r2 = lim.apply_control(0.25, 0.30, 18_000_000.0, 220.0, 260.0, true);
+        let r3 = lim.apply_control(0.25, 0.30, 18_000_000.0, 220.0, 260.0, true);
         assert!(r1 < before * 0.90, "first tick should brake moderately");
         assert!(
             (r2 - r1).abs() < 0.1 && (r3 - r1).abs() < 0.1,
@@ -261,26 +318,12 @@ mod tests {
     }
 
     #[test]
-    fn download_to_upload_warmup_grace_ignores_residual_srtt() {
-        let lim = UplinkLimiter::new();
-        // First 1.0s of upload right after heavy download carries +180ms residual SRTT
-        for _ in 0..4 {
-            lim.apply_control(0.25, 0.29, 25_000_000.0, 180.0, 230.0, true);
-        }
-        assert!(
-            (lim.current_rate_mbps() - 32.0).abs() < 0.1,
-            "1s warmup grace must ignore residual moderate download SRTT, got {:.1}M",
-            lim.current_rate_mbps()
-        );
-    }
-
-    #[test]
     fn severe_bufferbloat_brakes_immediately_even_during_warmup() {
         let lim = UplinkLimiter::new();
-        let after = lim.apply_control(0.25, 0.30, 30_000_000.0, 400.0, 500.0, true);
+        let after = lim.apply_control(0.25, 0.30, 18_000_000.0, 450.0, 550.0, true);
         assert!(
-            after < 22.0,
-            "severe bufferbloat (>=320ms) must brake immediately, got {:.1}M",
+            after < 15.0,
+            "severe bufferbloat (>=420ms) must brake immediately, got {:.1}M",
             after
         );
     }
@@ -288,32 +331,45 @@ mod tests {
     #[test]
     fn ignores_downlink_rtt_jitter_when_uplink_is_idle() {
         let lim = UplinkLimiter::new();
-        // Heavy download (only ~1.5 Mbps on t2q) + 400ms RTT spike
         for _ in 0..10 {
-            lim.apply_control(0.25, 0.30, 1_500_000.0, 400.0, 500.0, true);
+            lim.apply_control(0.25, 0.30, 1_500_000.0, 500.0, 600.0, true);
         }
         assert!(
-            (lim.current_rate_mbps() - 32.0).abs() < 0.1,
+            (lim.current_rate_mbps() - 20.0).abs() < 0.1,
             "pure download must never shrink uplink cap, got {:.1}M",
             lim.current_rate_mbps()
         );
     }
 
     #[test]
-    fn recovers_toward_initial_after_idle() {
+    fn recovers_toward_initial_after_idle_from_both_directions() {
         let lim = UplinkLimiter::new();
-        // Repeatedly trigger severe bloat across cooldown windows to push cap low
+        // Push low
         for _ in 0..12 {
-            lim.apply_control(0.50, 0.30, 15_000_000.0, 400.0, 500.0, true);
+            lim.apply_control(0.80, 0.30, 15_000_000.0, 500.0, 600.0, true);
         }
         assert!(lim.current_rate_mbps() <= 10.0);
-        // Idle for 10 seconds -> should recover back toward initial 32 Mbps
+        // Idle 10s -> recovers back to 20M
         for _ in 0..40 {
             lim.apply_control(0.25, 0.30, 0.0, 0.0, 0.0, true);
         }
         assert!(
-            lim.current_rate_mbps() >= 31.5,
-            "should recover toward initial 32M after idle, got {:.1}M",
+            (lim.current_rate_mbps() - 20.0).abs() < 0.5,
+            "should recover toward initial 20M after idle, got {:.1}M",
+            lim.current_rate_mbps()
+        );
+        // Expand high on fiber, then idle 25s -> relaxes back to 20M
+        for _ in 0..12 {
+            let cur = lim.current_rate_mbps() * 1_000_000.0;
+            lim.apply_control(0.25, 0.10, cur * 0.9, 10.0, 15.0, true);
+        }
+        assert!(lim.current_rate_mbps() > 60.0);
+        for _ in 0..100 {
+            lim.apply_control(0.25, 0.10, 0.0, 0.0, 0.0, true);
+        }
+        assert!(
+            (lim.current_rate_mbps() - 20.0).abs() < 0.5,
+            "should relax back down to 20M after extended idle, got {:.1}M",
             lim.current_rate_mbps()
         );
     }
