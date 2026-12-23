@@ -1,0 +1,95 @@
+name: Build quic-pep
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Prepare patched quinn-proto-0.11.19
+        run: |
+          set -euo pipefail
+          command -v patch >/dev/null || (sudo apt-get update && sudo apt-get install -y patch)
+          curl -fsSL "https://static.crates.io/crates/quinn-proto/quinn-proto-0.11.19.crate" \
+            | tar -xz -C patches
+          patch -p1 -d patches/quinn-proto-0.11.19 < patches/quinn-proto-0.11.19.patch
+          cat >> Cargo.toml <<'EOF'
+
+          [patch.crates-io]
+          quinn-proto = { path = "patches/quinn-proto-0.11.19" }
+          EOF
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-gnu,aarch64-unknown-linux-musl
+
+      - name: Setup aarch64-unknown-linux-musl cross toolchain
+        uses: taiki-e/setup-cross-toolchain-action@v1
+        with:
+          target: aarch64-unknown-linux-musl
+
+      - name: Pin quinn-proto 0.11.19 and verify patch resolution
+        run: |
+          set -euo pipefail
+          cargo generate-lockfile
+          cargo update -p quinn-proto --precise 0.11.19
+          cargo tree -p quinn-proto
+          cargo tree -p quinn-proto | grep -q "patches/quinn-proto-0.11.19"
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: true
+
+      - name: Run unit tests (release)
+        run: cargo test --release --target x86_64-unknown-linux-gnu
+
+      - name: Build x86_64-unknown-linux-gnu
+        run: cargo build --release --target x86_64-unknown-linux-gnu
+
+      - name: Build aarch64-unknown-linux-musl
+        run: cargo build --release --target aarch64-unknown-linux-musl
+
+      - name: Package binaries and checksums
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          cp target/x86_64-unknown-linux-gnu/release/quic-pep dist/quic-pep-x86_64-unknown-linux-gnu
+          cp target/aarch64-unknown-linux-musl/release/quic-pep dist/quic-pep-aarch64-unknown-linux-musl
+          chmod +x dist/quic-pep-*
+          file dist/quic-pep-*
+          ls -lh dist/quic-pep-*
+          (cd dist && sha256sum quic-pep-* | tee SHA256SUMS.txt)
+          {
+            echo "### Build Artifacts"
+            echo '```'
+            cat dist/SHA256SUMS.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload x86_64 artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: quic-pep-x86_64-unknown-linux-gnu
+          path: |
+            dist/quic-pep-x86_64-unknown-linux-gnu
+            dist/SHA256SUMS.txt
+
+      - name: Upload aarch64 artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: quic-pep-aarch64-unknown-linux-musl
+          path: |
+            dist/quic-pep-aarch64-unknown-linux-musl
+            dist/SHA256SUMS.txt

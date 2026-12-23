@@ -1,0 +1,415 @@
+use anyhow::{anyhow, bail, Context, Result};
+use bytes::{Bytes, BytesMut};
+use quinn::congestion::BbrConfig;
+use quinn::{MtuDiscoveryConfig, TransportConfig, VarInt};
+use std::fs;
+use std::io::IoSlice;
+use std::net::{Ipv4Addr, Ipv6Addr};
+use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+
+pub const ALPN_H3: &[u8] = b"h3";
+pub const CTRL_MAGIC: [u8; 4] = [0x50, 0x45, 0x50, 0x01];
+pub const CTRL_AUTH_OK: u8 = 0x00;
+pub const CTRL_PING: u8 = 0x01;
+pub const CTRL_PONG: u8 = 0x02;
+
+pub const STREAM_TCP_V4: u8 = 0x14;
+pub const STREAM_TCP_V6: u8 = 0x16;
+
+pub const PSK_LEN: usize = 32;
+pub const COPY_BUF_SIZE: usize = 64 * 1024;
+const READ_CHUNKS_MAX: usize = 16;
+
+/// Prefer TLS 1.3 AES-128-GCM-SHA256 first to leverage ARMv8 hardware AES+PMULL
+/// on MT7981B (10 rounds vs 14 for AES-256-GCM, avoiding software ChaCha20).
+pub fn crypto_provider() -> Arc<rustls::crypto::CryptoProvider> {
+    let mut provider = rustls::crypto::ring::default_provider();
+    provider.cipher_suites = vec![
+        rustls::crypto::ring::cipher_suite::TLS13_AES_128_GCM_SHA256,
+        rustls::crypto::ring::cipher_suite::TLS13_AES_256_GCM_SHA384,
+        rustls::crypto::ring::cipher_suite::TLS13_CHACHA20_POLY1305_SHA256,
+    ];
+    Arc::new(provider)
+}
+
+pub fn load_psk(path: &Path) -> Result<[u8; PSK_LEN]> {
+    let raw = fs::read_to_string(path)
+        .with_context(|| format!("failed to read PSK file {}", path.display()))?;
+    let hex_str = raw.trim();
+    if hex_str.len() != PSK_LEN * 2 {
+        bail!(
+            "PSK file must contain {} hex chars ({} bytes), got {}",
+            PSK_LEN * 2,
+            PSK_LEN,
+            hex_str.len()
+        );
+    }
+    let mut out = [0u8; PSK_LEN];
+    for i in 0..PSK_LEN {
+        out[i] = u8::from_str_radix(&hex_str[i * 2..i * 2 + 2], 16)
+            .map_err(|_| anyhow!("invalid hex in PSK file at byte {}", i))?;
+    }
+    Ok(out)
+}
+
+pub fn ct_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (x, y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+/// Server-side transport config: 1 MiB initial_window + 32 MiB send_window for fast
+/// high-RTT downlink ramp and full multi-stream aggregation.
+pub fn build_transport_config() -> Arc<TransportConfig> {
+    build_transport_config_inner(1372, 1024 * 1024, 32 * 1024 * 1024)
+}
+
+/// Client-side transport config: 256 KiB initial_window + 4 MiB send_window keeps router
+/// RAM and WAN uplink queues shallow (paired with dynamic delay-based `UplinkLimiter`),
+/// while preserving full 32 MiB / 8 MiB receive windows for 250+ Mbps downloads.
+pub fn build_client_transport_config() -> Arc<TransportConfig> {
+    build_transport_config_inner(1372, 256 * 1024, 4 * 1024 * 1024)
+}
+
+/// Asymmetric IPv4 (IPv6-Up + 16B PEPA header, IPv4-Down) client transport config:
+/// initial_mtu=1200 (+16B PEPA +48B IPv6/UDP = 1264 <= 1280 IPv6 min MTU),
+/// upper_bound=1372 (hits exact 1400B 5G IPv4 PMTU on downstream with zero overhead;
+/// IPv6 upstream = 1372 + 16 + 48 = 1436 <= 1440 5G IPv6 MTU).
+pub fn build_asym_transport_config() -> Arc<TransportConfig> {
+    build_transport_config_inner(1372, 256 * 1024, 4 * 1024 * 1024)
+}
+
+fn build_transport_config_inner(
+    mtu_upper: u16,
+    initial_window: u64,
+    send_window: u64,
+) -> Arc<TransportConfig> {
+    let mut cfg = TransportConfig::default();
+    let mut bbr = BbrConfig::default();
+    bbr.initial_window(initial_window);
+    cfg.congestion_controller_factory(Arc::new(bbr));
+    // With quinn-proto Assembler MAX_CHUNKS patched to 4096, an 8 MiB per-stream
+    // window raises single-stream BDP ceiling to ~200-230 Mbps @ 285-330ms RTT
+    // while keeping worst-case loss gaps well within 4096.
+    cfg.stream_receive_window(VarInt::from_u32(8 * 1024 * 1024));
+    cfg.receive_window(VarInt::from_u32(32 * 1024 * 1024));
+    cfg.send_window(send_window);
+    cfg.max_concurrent_bidi_streams(VarInt::from_u32(1024));
+    cfg.max_concurrent_uni_streams(VarInt::from_u32(256));
+    cfg.keep_alive_interval(Some(Duration::from_secs(10)));
+    cfg.max_idle_timeout(Some(Duration::from_secs(25).try_into().unwrap()));
+    cfg.initial_mtu(1200);
+    let mut mtu_cfg = MtuDiscoveryConfig::default();
+    mtu_cfg.upper_bound(mtu_upper);
+    cfg.mtu_discovery_config(Some(mtu_cfg));
+    Arc::new(cfg)
+}
+
+#[derive(Debug, Clone, Copy)]
+pub enum RelayTarget {
+    V4 {
+        dst: Ipv4Addr,
+        port: u16,
+    },
+    V6 {
+        src: Ipv6Addr,
+        dst: Ipv6Addr,
+        port: u16,
+    },
+}
+
+pub async fn write_relay_header<W: AsyncWrite + Unpin>(
+    w: &mut W,
+    target: RelayTarget,
+) -> Result<()> {
+    match target {
+        RelayTarget::V4 { dst, port } => {
+            let mut buf = [0u8; 7];
+            buf[0] = STREAM_TCP_V4;
+            buf[1..5].copy_from_slice(&dst.octets());
+            buf[5..7].copy_from_slice(&port.to_be_bytes());
+            w.write_all(&buf).await?;
+        }
+        RelayTarget::V6 { src, dst, port } => {
+            let mut buf = [0u8; 35];
+            buf[0] = STREAM_TCP_V6;
+            buf[1..17].copy_from_slice(&src.octets());
+            buf[17..33].copy_from_slice(&dst.octets());
+            buf[33..35].copy_from_slice(&port.to_be_bytes());
+            w.write_all(&buf).await?;
+        }
+    }
+    Ok(())
+}
+
+pub async fn write_mp_relay_header<W: AsyncWrite + Unpin>(
+    w: &mut W,
+    uid: u64,
+    target: RelayTarget,
+) -> Result<()> {
+    match target {
+        RelayTarget::V4 { dst, port } => {
+            let mut buf = [0u8; 15];
+            buf[0] = crate::stripe::STREAM_MP_TCP_V4;
+            buf[1..9].copy_from_slice(&uid.to_be_bytes());
+            buf[9..13].copy_from_slice(&dst.octets());
+            buf[13..15].copy_from_slice(&port.to_be_bytes());
+            w.write_all(&buf).await?;
+        }
+        RelayTarget::V6 { src, dst, port } => {
+            let mut buf = [0u8; 43];
+            buf[0] = crate::stripe::STREAM_MP_TCP_V6;
+            buf[1..9].copy_from_slice(&uid.to_be_bytes());
+            buf[9..25].copy_from_slice(&src.octets());
+            buf[25..41].copy_from_slice(&dst.octets());
+            buf[41..43].copy_from_slice(&port.to_be_bytes());
+            w.write_all(&buf).await?;
+        }
+    }
+    Ok(())
+}
+
+pub async fn read_relay_header_ext<R: AsyncRead + Unpin>(
+    r: &mut R,
+) -> Result<(RelayTarget, Option<u64>)> {
+    let mut kind = [0u8; 1];
+    r.read_exact(&mut kind).await?;
+    match kind[0] {
+        STREAM_TCP_V4 => {
+            let mut buf = [0u8; 6];
+            r.read_exact(&mut buf).await?;
+            let dst = Ipv4Addr::from([buf[0], buf[1], buf[2], buf[3]]);
+            let port = u16::from_be_bytes([buf[4], buf[5]]);
+            Ok((RelayTarget::V4 { dst, port }, None))
+        }
+        STREAM_TCP_V6 => {
+            let mut buf = [0u8; 34];
+            r.read_exact(&mut buf).await?;
+            let mut src_b = [0u8; 16];
+            let mut dst_b = [0u8; 16];
+            src_b.copy_from_slice(&buf[0..16]);
+            dst_b.copy_from_slice(&buf[16..32]);
+            let port = u16::from_be_bytes([buf[32], buf[33]]);
+            Ok((
+                RelayTarget::V6 {
+                    src: Ipv6Addr::from(src_b),
+                    dst: Ipv6Addr::from(dst_b),
+                    port,
+                },
+                None,
+            ))
+        }
+        crate::stripe::STREAM_MP_TCP_V4 => {
+            let mut buf = [0u8; 14];
+            r.read_exact(&mut buf).await?;
+            let uid = u64::from_be_bytes(buf[0..8].try_into().unwrap());
+            let dst = Ipv4Addr::from([buf[8], buf[9], buf[10], buf[11]]);
+            let port = u16::from_be_bytes([buf[12], buf[13]]);
+            Ok((RelayTarget::V4 { dst, port }, Some(uid)))
+        }
+        crate::stripe::STREAM_MP_TCP_V6 => {
+            let mut buf = [0u8; 42];
+            r.read_exact(&mut buf).await?;
+            let uid = u64::from_be_bytes(buf[0..8].try_into().unwrap());
+            let mut src_b = [0u8; 16];
+            let mut dst_b = [0u8; 16];
+            src_b.copy_from_slice(&buf[8..24]);
+            dst_b.copy_from_slice(&buf[24..40]);
+            let port = u16::from_be_bytes([buf[40], buf[41]]);
+            Ok((
+                RelayTarget::V6 {
+                    src: Ipv6Addr::from(src_b),
+                    dst: Ipv6Addr::from(dst_b),
+                    port,
+                },
+                Some(uid),
+            ))
+        }
+        other => bail!("unknown stream type: 0x{:02x}", other),
+    }
+}
+
+pub async fn relay_bidi(
+    tcp: tokio::net::TcpStream,
+    q_send: quinn::SendStream,
+    q_recv: quinn::RecvStream,
+) {
+    relay_bidi_tracked(tcp, q_send, q_recv, None, None).await;
+}
+
+/// Zero-overhead bidirectional relay.
+/// When `stream_bytes` is provided, increments a per-stream relaxed atomic counter
+/// so the 500ms telemetry task can classify busy vs idle streams with zero timers
+/// and zero clock syscalls on the hot data path.
+/// When `uplink` is provided (client side), applies dynamic delay-based uplink pacing
+/// so bulk uploads backpressure local TCP instead of bloating WAN queues.
+pub async fn relay_bidi_tracked(
+    tcp: tokio::net::TcpStream,
+    mut q_send: quinn::SendStream,
+    mut q_recv: quinn::RecvStream,
+    stream_bytes: Option<Arc<AtomicUsize>>,
+    uplink: Option<Arc<crate::uplink::UplinkLimiter>>,
+) {
+    let (mut tcp_r, mut tcp_w) = tcp.into_split();
+    let tx_bytes = stream_bytes.clone();
+    let rx_bytes = stream_bytes;
+
+    let t2q = async move {
+        let mut buf = BytesMut::with_capacity(COPY_BUF_SIZE);
+        loop {
+            if buf.capacity() < 8192 {
+                buf.reserve(COPY_BUF_SIZE);
+            }
+            tokio::select! {
+                res = tcp_r.read_buf(&mut buf) => {
+                    match res {
+                        Ok(0) => {
+                            let _ = q_send.finish();
+                            break;
+                        }
+                        Ok(_) => {
+                            let chunk = buf.split().freeze();
+                            let len = chunk.len();
+                            if let Some(lim) = &uplink {
+                                tokio::select! {
+                                    _ = lim.acquire(len) => {}
+                                    _ = q_send.stopped() => break,
+                                }
+                            }
+                            if q_send.write_chunk(chunk).await.is_err() {
+                                break;
+                            }
+                            if let Some(c) = &tx_bytes {
+                                c.fetch_add(len, Ordering::Relaxed);
+                            }
+                        }
+                        Err(_) => {
+                            let _ = q_send.reset(VarInt::from_u32(0));
+                            break;
+                        }
+                    }
+                }
+                _ = q_send.stopped() => {
+                    break;
+                }
+            }
+        }
+    };
+
+    let q2t = async move {
+        let mut chunks: [Bytes; READ_CHUNKS_MAX] = std::array::from_fn(|_| Bytes::new());
+        loop {
+            match q_recv.read_chunks(&mut chunks).await {
+                Ok(None) => {
+                    let _ = tcp_w.shutdown().await;
+                    break;
+                }
+                Ok(Some(n)) => {
+                    let mut idx = 0;
+                    let mut offset = 0;
+                    let mut failed = false;
+                    while idx < n {
+                        let mut slices: [IoSlice<'_>; READ_CHUNKS_MAX] =
+                            [IoSlice::new(&[]); READ_CHUNKS_MAX];
+                        let mut sc = 0;
+                        for i in idx..n {
+                            let s = if i == idx {
+                                &chunks[i][offset..]
+                            } else {
+                                &chunks[i][..]
+                            };
+                            if !s.is_empty() {
+                                slices[sc] = IoSlice::new(s);
+                                sc += 1;
+                            }
+                        }
+                        if sc == 0 {
+                            break;
+                        }
+                        match tcp_w.write_vectored(&slices[..sc]).await {
+                            Ok(0) | Err(_) => {
+                                let _ = q_recv.stop(VarInt::from_u32(0));
+                                failed = true;
+                                break;
+                            }
+                            Ok(mut written) => {
+                                if let Some(c) = &rx_bytes {
+                                    c.fetch_add(written, Ordering::Relaxed);
+                                }
+                                while idx < n && written > 0 {
+                                    let rem = chunks[idx].len() - offset;
+                                    if written >= rem {
+                                        written -= rem;
+                                        idx += 1;
+                                        offset = 0;
+                                    } else {
+                                        offset += written;
+                                        written = 0;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    for c in &mut chunks[..n] {
+                        *c = Bytes::new();
+                    }
+                    if failed {
+                        break;
+                    }
+                }
+                Err(_) => {
+                    let _ = tcp_w.shutdown().await;
+                    break;
+                }
+            }
+        }
+    };
+
+    tokio::join!(t2q, q2t);
+}
+
+pub fn parse_port_range(s: &str) -> Result<(u16, u16)> {
+    if let Some((a, b)) = s.split_once('-') {
+        let start: u16 = a.trim().parse().context("invalid start port")?;
+        let end: u16 = b.trim().parse().context("invalid end port")?;
+        if start == 0 || end < start {
+            bail!("invalid port range: {}", s);
+        }
+        Ok((start, end))
+    } else {
+        let p: u16 = s.trim().parse().context("invalid port")?;
+        if p == 0 {
+            bail!("port cannot be 0");
+        }
+        Ok((p, p))
+    }
+}
+
+pub fn parse_v6_prefix(s: &str) -> Result<(u128, u8)> {
+    let (addr_str, len_str) = s
+        .split_once('/')
+        .ok_or_else(|| anyhow!("expected IPv6 CIDR like 2001:db8::/64, got {}", s))?;
+    let addr: Ipv6Addr = addr_str.parse().context("invalid IPv6 prefix address")?;
+    let prefix_len: u8 = len_str.parse().context("invalid IPv6 prefix length")?;
+    if prefix_len > 128 {
+        bail!("IPv6 prefix length > 128");
+    }
+    Ok((u128::from(addr), prefix_len))
+}
+
+pub fn v6_in_prefix(addr: Ipv6Addr, net: u128, prefix_len: u8) -> bool {
+    if prefix_len == 0 {
+        return true;
+    }
+    let mask = u128::MAX << (128 - prefix_len as u32);
+    (u128::from(addr) & mask) == (net & mask)
+}

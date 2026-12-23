@@ -1,0 +1,45 @@
+--- a/src/congestion/bbr/mod.rs
++++ b/src/congestion/bbr/mod.rs
+@@ -445,7 +445,21 @@
+         self.update_recovery_state(is_round_start);
+ 
+         if self.mode == Mode::ProbeBw {
+-            self.update_gain_cycle_phase(now, in_flight);
++            // Wakeup fast-probe: when leaving idle into active demand with no loss,
++            // jump straight to the 1.25x probe phase instead of waiting out cruise RTTs.
++            if !app_limited
++                && !self.loss_state.has_losses()
++                && !self.recovery_state.in_recovery()
++                && self.prev_in_flight_count < self.min_cwnd
++                && in_flight >= self.min_cwnd
++                && self.current_cycle_offset >= 2
++            {
++                self.current_cycle_offset = 0;
++                self.pacing_gain = K_PACING_GAIN[0];
++                self.last_cycle_start = Some(now);
++            } else {
++                self.update_gain_cycle_phase(now, in_flight);
++            }
+         }
+ 
+         if is_round_start && !self.is_at_full_bandwidth {
+@@ -639,7 +653,7 @@
+ // The newly derived CWND gain for STARTUP, 2.
+ const K_DERIVED_HIGH_CWNDGAIN: f32 = 2.0;
+ // The cycle of gains used during the ProbeBw stage.
+-const K_PACING_GAIN: [f32; 8] = [1.25, 0.75, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0];
++const K_PACING_GAIN: [f32; 5] = [1.25, 0.75, 1.0, 1.0, 1.0];
+ 
+ const K_STARTUP_GROWTH_TARGET: f32 = 1.25;
+ const K_ROUND_TRIPS_WITHOUT_GROWTH_BEFORE_EXITING_STARTUP: u8 = 3;
+--- a/src/connection/assembler.rs
++++ b/src/connection/assembler.rs
+@@ -358,7 +358,7 @@
+ ///
+ /// Independent of how much memory those spans over-allocate. A frame is rejected only
+ /// if compaction cannot get the count back down to this.
+-const MAX_CHUNKS: usize = 1024;
++const MAX_CHUNKS: usize = 4096;
+ 
+ /// Minimum size of a defragmented chunk that is retained without coalescing.
+ ///

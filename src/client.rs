@@ -1,0 +1,2620 @@
+use crate::asym::{encode_header, probe_direct_v4, AsymClientSocket, KIND_PUNCH};
+use crate::obfs::wrap_udp_socket;
+use crate::proto::{
+    build_asym_transport_config, build_client_transport_config, crypto_provider, load_psk,
+    parse_port_range, relay_bidi_tracked, write_mp_relay_header, write_relay_header, RelayTarget,
+    ALPN_H3, CTRL_AUTH_OK, CTRL_MAGIC, CTRL_PING, CTRL_PONG, PSK_LEN,
+};
+use crate::sock::{bind_tproxy_v4, bind_tproxy_v6, bind_udp_socket, tune_tcp};
+use crate::stripe::{
+    relay_bidi_mp_client, run_client_uni_acceptor, StripeHub, CTRL_JOIN_GROUP, GROUP_ID_LEN,
+};
+use crate::uplink::UplinkLimiter;
+use anyhow::{anyhow, bail, Context, Result};
+use quinn::crypto::rustls::QuicClientConfig;
+use quinn::{ClientConfig, Connection, Endpoint, EndpointConfig, VarInt};
+use rand::Rng;
+use std::collections::VecDeque;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex as StdMutex, Weak};
+use std::time::{Duration, Instant};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::process::Command;
+use tokio::sync::{Mutex as AsyncMutex, Notify, RwLock};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TunnelMode {
+    Failover,
+    DualActive,
+}
+
+pub struct ClientOpts {
+    pub sni: String,
+    pub primary: Ipv4Addr,
+    pub fallback: Ipv6Addr,
+    pub ports: String,
+    pub psk_file: PathBuf,
+    pub tproxy_v4: SocketAddrV4,
+    pub tproxy_v6: SocketAddrV6,
+    pub nft_script: Option<PathBuf>,
+    pub primary_probe_secs: u64,
+    pub backoff_init_secs: u64,
+    pub backoff_max_secs: u64,
+    pub mode: TunnelMode,
+    pub ramp_secs: u64,
+    pub probe_init_secs: u64,
+    pub probe_max_secs: u64,
+    pub obfs: bool,
+    pub asym_v4: bool,
+    pub stripe: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PathKind {
+    V4,
+    V6,
+}
+
+impl PathKind {
+    fn label(self) -> &'static str {
+        match self {
+            PathKind::V4 => "v4",
+            PathKind::V6 => "v6",
+        }
+    }
+}
+
+const HB_INTERVAL_OK: Duration = Duration::from_secs(3);
+const HB_INTERVAL_MISS: Duration = Duration::from_secs(1);
+const HB_TIMEOUT: Duration = Duration::from_secs(4);
+const HB_MAX_MISSES: u32 = 3;
+
+const IPV4_PROBATION_PINGS: u32 = 4;
+const IPV4_PROBATION_INTERVAL: Duration = Duration::from_secs(5);
+const IPV4_PROBATION_TIMEOUT: Duration = Duration::from_secs(4);
+const IPV4_SHORT_LIVED_SECS: u64 = 600;
+const IPV4_STABLE_RESET_SECS: u64 = 900;
+const IPV4_PROBE_MAX_SECS: u64 = 7200;
+
+const DUAL_PROBATION_PINGS: u32 = 3;
+const DUAL_PROBATION_INTERVAL: Duration = Duration::from_secs(4);
+const DUAL_PROBATION_TIMEOUT: Duration = Duration::from_secs(4);
+const DUAL_SHORT_LIVED_SECS: u64 = 120;
+const DUAL_STABLE_RESET_SECS: u64 = 300;
+const ASYM_ROTATE_INTERVAL: Duration = Duration::from_secs(180);
+const ASYM_PREV_DRAIN_SECS: u64 = 6;
+const ASYM_DIRECT_PROBE_INTERVAL: Duration = Duration::from_secs(600);
+
+const TELEMETRY_TICK_MS: u64 = 500;
+const STREAM_BUSY_BYTES_PER_TICK: usize = 16 * 1024;
+const STREAM_BUSY_HOLD_TICKS: u8 = 3;
+const RECENT_OPEN_WINDOW: Duration = Duration::from_millis(1200);
+const INITIAL_BW_EST_MBPS: f64 = 30.0;
+const IDLE_HIGH_BW_ANCHOR_MBPS: f64 = 60.0;
+const IDLE_HIGH_BW_STALE_SECS: u64 = 180;
+const MIN_BW_EST_MBPS: f64 = 5.0;
+const MAX_BW_EST_MBPS: f64 = 500.0;
+
+const RAMP_INITIAL_BOOT: f64 = 0.25;
+const RAMP_INITIAL_RECOVERY: f64 = 0.12;
+const RAMP_BACKOFF_FACTOR: f64 = 0.75;
+
+const EXPLORE_STALE_SECS: f64 = 45.0;
+const EXPLORE_GAIN: f64 = 0.45;
+const RTT_EXPONENT: f64 = 1.3;
+
+#[derive(Debug, Clone)]
+struct PathMetrics {
+    rtt_ms: f64,
+    base_rtt_ms: f64,
+    jitter_ms: f64,
+    rx_mbps: f64,
+    tx_mbps: f64,
+    est_bw_mbps: f64,
+    health: f64,
+    ramp_progress: f64,
+    hb_misses: u32,
+    last_measured_at: Option<Instant>,
+    last_explore_at: Option<Instant>,
+    connected_at: Instant,
+    recent_opens: VecDeque<Instant>,
+}
+
+struct TelemetrySample {
+    dt_secs: f64,
+    inst_rx_mbps: f64,
+    inst_tx_mbps: f64,
+    conn_rtt_ms: Option<f64>,
+    loss_rate: f64,
+    black_holes: u64,
+    busy_streams: usize,
+    ramp_secs: u64,
+    now: Instant,
+}
+
+impl PathMetrics {
+    fn new(init_rtt_ms: u64, initial_ramp: f64, now: Instant) -> Self {
+        Self::new_with_bw(init_rtt_ms, initial_ramp, INITIAL_BW_EST_MBPS, now)
+    }
+
+    fn new_with_bw(
+        init_rtt_ms: u64,
+        initial_ramp: f64,
+        initial_est_bw: f64,
+        now: Instant,
+    ) -> Self {
+        let rtt = (init_rtt_ms as f64).max(1.0);
+        Self {
+            rtt_ms: rtt,
+            base_rtt_ms: rtt,
+            jitter_ms: 0.0,
+            rx_mbps: 0.0,
+            tx_mbps: 0.0,
+            est_bw_mbps: initial_est_bw.clamp(MIN_BW_EST_MBPS, MAX_BW_EST_MBPS),
+            health: 1.0,
+            ramp_progress: initial_ramp.clamp(RAMP_INITIAL_RECOVERY, 1.0),
+            hb_misses: 0,
+            last_measured_at: None,
+            last_explore_at: None,
+            connected_at: now,
+            recent_opens: VecDeque::new(),
+        }
+    }
+
+    fn prune_recent_opens(&mut self, now: Instant) -> usize {
+        while let Some(&front) = self.recent_opens.front() {
+            if now.duration_since(front) > RECENT_OPEN_WINDOW {
+                self.recent_opens.pop_front();
+            } else {
+                break;
+            }
+        }
+        self.recent_opens.len()
+    }
+
+    fn record_open(&mut self, now: Instant) {
+        self.prune_recent_opens(now);
+        self.recent_opens.push_back(now);
+    }
+
+    fn record_hb_ok(&mut self, rtt_ms: u64) {
+        let sample = (rtt_ms as f64).max(1.0);
+        let diff = (sample - self.rtt_ms).abs();
+        self.jitter_ms = 0.75 * self.jitter_ms + 0.25 * diff;
+        self.rtt_ms = 0.70 * self.rtt_ms + 0.30 * sample;
+        if sample < self.base_rtt_ms {
+            self.base_rtt_ms = 0.65 * self.base_rtt_ms + 0.35 * sample;
+        }
+        self.hb_misses = 0;
+    }
+
+    fn record_hb_miss(&mut self, misses: u32) {
+        self.hb_misses = misses;
+        self.health = (self.health * 0.5).max(0.10);
+        if self.ramp_progress < 1.0 {
+            self.ramp_progress =
+                (self.ramp_progress * RAMP_BACKOFF_FACTOR).max(RAMP_INITIAL_RECOVERY);
+        }
+    }
+
+    /// Closed-loop continuous telemetry update:
+    /// - tracks smoothed throughput, RTT & queue inflation
+    /// - probes bandwidth headroom upward when clean & unsaturated, clamps on queueing/loss
+    /// - drives QoS-friendly AIMD ramp where faster/cleaner paths climb faster and carry more load
+    fn update_telemetry(&mut self, s: &TelemetrySample) {
+        let dt = s.dt_secs.max(0.1);
+        let alpha = (dt / (dt + 0.6)).clamp(0.20, 0.65);
+        self.rx_mbps = (1.0 - alpha) * self.rx_mbps + alpha * s.inst_rx_mbps;
+        self.tx_mbps = (1.0 - alpha) * self.tx_mbps + alpha * s.inst_tx_mbps;
+        let load_mbps = self.rx_mbps.max(self.tx_mbps);
+        let inst_load_mbps = s.inst_rx_mbps.max(s.inst_tx_mbps);
+
+        if let Some(conn_rtt) = s.conn_rtt_ms {
+            if (1.0..5000.0).contains(&conn_rtt) {
+                let diff = (conn_rtt - self.rtt_ms).abs();
+                self.jitter_ms = 0.80 * self.jitter_ms + 0.20 * diff;
+                self.rtt_ms = 0.72 * self.rtt_ms + 0.28 * conn_rtt;
+            }
+        }
+
+        // Minimum-filtered baseline RTT with slow upward drift (+1.5 ms/min) to adapt to route shifts
+        if self.rtt_ms < self.base_rtt_ms {
+            self.base_rtt_ms = 0.65 * self.base_rtt_ms + 0.35 * self.rtt_ms;
+        } else {
+            self.base_rtt_ms = (self.base_rtt_ms + 0.025 * dt).min(self.rtt_ms);
+        }
+        let queue_delta_ms = (self.rtt_ms - self.base_rtt_ms).max(0.0);
+        let queue_inflation = queue_delta_ms / self.base_rtt_ms.max(10.0);
+
+        // Continuous health score [0.10, 1.0]
+        let rtt_ratio = (self.base_rtt_ms / self.rtt_ms.max(1.0)).clamp(0.45, 1.0);
+        let miss_penalty = 0.5_f64.powi(self.hb_misses as i32);
+        let loss_penalty = if s.black_holes > 0 {
+            0.40
+        } else if s.loss_rate > 0.08 {
+            0.50
+        } else if s.loss_rate > 0.03 {
+            0.75
+        } else {
+            1.0
+        };
+        let target_health = (rtt_ratio * miss_penalty * loss_penalty).clamp(0.10, 1.0);
+        if target_health < self.health {
+            self.health = 0.40 * self.health + 0.60 * target_health;
+        } else {
+            self.health = 0.78 * self.health + 0.22 * target_health;
+        }
+
+        // Closed-loop QoS AIMD ramp:
+        // Clean traffic delivery proves headroom and accelerates ramp up to 4x;
+        // loss, blackholes, heartbeat misses, or severe RTT bloat (>70% AND >120ms,
+        // avoiding false backoff from normal ~60-90ms 5G cellular full-load queueing)
+        // step ramp back multiplicatively.
+        let heavy_rtt_bloat = queue_inflation > 0.70 && queue_delta_ms > 120.0;
+        let stressed = self.hb_misses > 0
+            || s.black_holes > 0
+            || s.loss_rate > 0.04
+            || (heavy_rtt_bloat && inst_load_mbps > 5.0);
+        if stressed {
+            if self.ramp_progress < 1.0 || s.black_holes > 0 || self.hb_misses > 0 {
+                let factor = RAMP_BACKOFF_FACTOR.powf(dt.min(1.0));
+                self.ramp_progress = (self.ramp_progress * factor).max(RAMP_INITIAL_RECOVERY);
+            }
+        } else if self.ramp_progress < 1.0 {
+            let base_step = dt / (s.ramp_secs.max(10) as f64);
+            let clean_traffic_boost =
+                if inst_load_mbps >= 2.0 && !heavy_rtt_bloat && queue_delta_ms < 100.0 && s.loss_rate < 0.01 {
+                    1.0 + (load_mbps / 25.0).min(3.0)
+                } else {
+                    1.0
+                };
+            self.ramp_progress = (self.ramp_progress + base_step * clean_traffic_boost).min(1.0);
+        }
+
+        // Fast headroom-aware bandwidth estimator (BBR-style delivery + queueing feedback).
+        // Only adapt downward while traffic is actively flowing (inst_load >= 2M & busy >= 1)
+        // so a post-download EWMA drain tail never erases the path's true measured capacity.
+        if inst_load_mbps >= 2.0 {
+            self.last_measured_at = Some(s.now);
+            let congested = s.black_holes > 0
+                || self.hb_misses > 0
+                || s.loss_rate > 0.02
+                || (queue_inflation > 0.22 && queue_delta_ms > 45.0);
+
+            if inst_load_mbps > self.est_bw_mbps {
+                // Immediately lift estimate when path proves higher delivery rate
+                self.est_bw_mbps = (0.35 * self.est_bw_mbps + 0.65 * inst_load_mbps)
+                    .min(MAX_BW_EST_MBPS);
+            } else if congested && s.busy_streams >= 1 {
+                // Queue buildup or loss under active load -> converge onto true bottleneck capacity
+                let pull = if s.black_holes > 0 || s.loss_rate > 0.05 {
+                    0.30
+                } else {
+                    0.18
+                };
+                self.est_bw_mbps = ((1.0 - pull) * self.est_bw_mbps
+                    + pull * load_mbps.max(MIN_BW_EST_MBPS))
+                .max(MIN_BW_EST_MBPS);
+            } else if s.busy_streams >= 1
+                && load_mbps >= self.est_bw_mbps * 0.65
+                && queue_inflation < 0.10
+                && s.loss_rate < 0.01
+            {
+                // Clean delivery approaching estimate with flat RTT -> probe remaining headroom upward
+                let growth = (self.est_bw_mbps * 0.12 + 3.0) * dt;
+                self.est_bw_mbps = (self.est_bw_mbps + growth).min(MAX_BW_EST_MBPS);
+            } else if s.busy_streams >= 2 && load_mbps < self.est_bw_mbps * 0.80 {
+                // Multiple active streams plateauing below estimate -> gently tighten estimate
+                let decay = 0.10 * dt.min(1.0);
+                self.est_bw_mbps = ((1.0 - decay) * self.est_bw_mbps
+                    + decay * load_mbps.max(MIN_BW_EST_MBPS))
+                .max(MIN_BW_EST_MBPS);
+            }
+        } else {
+            // Stale idle path that was previously throttled low gently relaxes toward neutral prior;
+            // likewise, a long-idle path carrying a stale benchmark peak (>60M) relaxes gently
+            // toward a neutral anchor so it does not starve its peer of short web flows forever.
+            let idle_secs = match self.last_measured_at {
+                Some(t) => s.now.duration_since(t).as_secs(),
+                None => s.now.duration_since(self.connected_at).as_secs(),
+            };
+            let stale_low = match self.last_measured_at {
+                Some(_) => idle_secs >= 60,
+                None => idle_secs >= 30,
+            };
+            if stale_low && self.health >= 0.90 && self.est_bw_mbps < INITIAL_BW_EST_MBPS {
+                let relax = (0.015 * dt).min(0.05);
+                self.est_bw_mbps =
+                    (1.0 - relax) * self.est_bw_mbps + relax * INITIAL_BW_EST_MBPS;
+            } else if self.last_measured_at.is_some()
+                && idle_secs >= IDLE_HIGH_BW_STALE_SECS
+                && self.est_bw_mbps > IDLE_HIGH_BW_ANCHOR_MBPS
+            {
+                let relax = (0.004 * dt).min(0.02);
+                self.est_bw_mbps =
+                    (1.0 - relax) * self.est_bw_mbps + relax * IDLE_HIGH_BW_ANCHOR_MBPS;
+            }
+        }
+    }
+}
+
+struct ActivePath {
+    kind: PathKind,
+    conn: Connection,
+    stable_id: usize,
+    #[allow(dead_code)]
+    desc: String,
+    open_streams: Arc<AtomicUsize>,
+    busy_streams: Arc<AtomicUsize>,
+    stream_trackers: StdMutex<Vec<(Weak<AtomicUsize>, u8)>>,
+    metrics: Arc<StdMutex<PathMetrics>>,
+}
+
+impl ActivePath {
+    fn new(
+        kind: PathKind,
+        conn: Connection,
+        desc: String,
+        init_rtt_ms: u64,
+        initial_ramp: f64,
+    ) -> Self {
+        Self::new_with_bw(kind, conn, desc, init_rtt_ms, initial_ramp, INITIAL_BW_EST_MBPS)
+    }
+
+    fn new_with_bw(
+        kind: PathKind,
+        conn: Connection,
+        desc: String,
+        init_rtt_ms: u64,
+        initial_ramp: f64,
+        initial_est_bw: f64,
+    ) -> Self {
+        let stable_id = conn.stable_id();
+        Self {
+            kind,
+            conn,
+            stable_id,
+            desc,
+            open_streams: Arc::new(AtomicUsize::new(0)),
+            busy_streams: Arc::new(AtomicUsize::new(0)),
+            stream_trackers: StdMutex::new(Vec::new()),
+            metrics: Arc::new(StdMutex::new(PathMetrics::new_with_bw(
+                init_rtt_ms,
+                initial_ramp,
+                initial_est_bw,
+                Instant::now(),
+            ))),
+        }
+    }
+
+    fn register_stream_tracker(&self) -> Arc<AtomicUsize> {
+        let counter = Arc::new(AtomicUsize::new(0));
+        self.stream_trackers
+            .lock()
+            .unwrap()
+            .push((Arc::downgrade(&counter), 0));
+        counter
+    }
+
+    fn sample_busy_streams(&self) -> usize {
+        let mut trackers = self.stream_trackers.lock().unwrap();
+        let mut busy = 0usize;
+        trackers.retain_mut(|(weak, hold_ticks)| {
+            let Some(counter) = weak.upgrade() else {
+                return false;
+            };
+            let bytes = counter.swap(0, Ordering::Relaxed);
+            if bytes >= STREAM_BUSY_BYTES_PER_TICK {
+                *hold_ticks = STREAM_BUSY_HOLD_TICKS;
+                busy += 1;
+            } else if *hold_ticks > 0 {
+                *hold_ticks -= 1;
+                if *hold_ticks > 0 {
+                    busy += 1;
+                }
+            }
+            true
+        });
+        self.busy_streams.store(busy, Ordering::Relaxed);
+        busy
+    }
+
+    fn snapshot(&self, now: Instant) -> PathSnapshot {
+        let mut m = self.metrics.lock().unwrap();
+        let recent_opens = m.prune_recent_opens(now);
+        PathSnapshot {
+            rtt_ms: m.rtt_ms,
+            jitter_ms: m.jitter_ms,
+            rx_mbps: m.rx_mbps,
+            tx_mbps: m.tx_mbps,
+            est_bw_mbps: m.est_bw_mbps,
+            health: m.health,
+            ramp_progress: m.ramp_progress,
+            open_streams: self.open_streams.load(Ordering::Relaxed),
+            busy_streams: self.busy_streams.load(Ordering::Relaxed),
+            recent_opens,
+            last_measured_at: m.last_measured_at,
+            last_explore_at: m.last_explore_at,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct PathSnapshot {
+    rtt_ms: f64,
+    jitter_ms: f64,
+    rx_mbps: f64,
+    tx_mbps: f64,
+    est_bw_mbps: f64,
+    health: f64,
+    ramp_progress: f64,
+    open_streams: usize,
+    busy_streams: usize,
+    recent_opens: usize,
+    last_measured_at: Option<Instant>,
+    last_explore_at: Option<Instant>,
+}
+
+impl PathSnapshot {
+    fn active_streams(&self) -> usize {
+        self.busy_streams + self.recent_opens
+    }
+
+    fn is_under_ramp_cap(&self) -> bool {
+        match ramp_max_streams(self.ramp_progress) {
+            Some(cap) => {
+                self.active_streams() < cap && self.open_streams < cap.saturating_mul(4)
+            }
+            None => true,
+        }
+    }
+}
+
+fn ramp_max_streams(ramp_progress: f64) -> Option<usize> {
+    if ramp_progress >= 0.995 {
+        None
+    } else {
+        // Continuous exponential ramp: 0.12 -> 1, 0.25 -> 2, 0.50 -> 4, 0.75 -> 8, 0.95 -> 13
+        let cap = 16.0_f64.powf(ramp_progress.clamp(0.0, 1.0)).floor() as usize;
+        Some(cap.max(1))
+    }
+}
+
+fn effective_capacity(s: &PathSnapshot) -> f64 {
+    (s.est_bw_mbps.max(MIN_BW_EST_MBPS) * s.health * s.ramp_progress).max(1.0)
+}
+
+fn committed_usage(s: &PathSnapshot, cap: f64) -> f64 {
+    let active = s.active_streams() as f64;
+    let measured = s.rx_mbps.max(s.tx_mbps);
+    let per_recent = (cap / (active + 1.0)).min(30.0);
+    measured + (s.recent_opens as f64) * per_recent
+}
+
+/// Unified symmetric score for any path (no mode switches, no hardcoded v4/v6 asymmetry):
+///   Score = (0.65 * Headroom + 0.35 * FairShare + UCB_ExploreBonus) / RTT^1.3
+fn path_score(me: &PathSnapshot, peer: &PathSnapshot, now: Instant) -> (f64, bool) {
+    let my_cap = effective_capacity(me);
+    let my_usage = committed_usage(me, my_cap);
+    let headroom = (my_cap - my_usage).max(0.0);
+    let fair_share = my_cap / (me.active_streams() as f64 + 1.0);
+    let base_bw = 0.65 * headroom + 0.35 * fair_share;
+
+    let mut explore_bonus = 0.0;
+    if me.active_streams() == 0 && me.health >= 0.80 {
+        let peer_cap = effective_capacity(peer);
+        let peer_usage = committed_usage(peer, peer_cap);
+        let peer_util = (peer_usage / peer_cap).clamp(0.0, 1.0);
+        if peer_util >= 0.30 || peer.active_streams() >= 2 {
+            let fresh_at = match (me.last_measured_at, me.last_explore_at) {
+                (Some(a), Some(b)) => Some(a.max(b)),
+                (a, b) => a.or(b),
+            };
+            let stale_frac = match fresh_at {
+                Some(t) => {
+                    (now.duration_since(t).as_secs_f64() / EXPLORE_STALE_SECS).clamp(0.0, 1.0)
+                }
+                None => 1.0,
+            };
+            explore_bonus = EXPLORE_GAIN * stale_frac * peer_util * peer_cap.max(40.0);
+        }
+    }
+
+    let effective_rtt = me.rtt_ms.max(10.0) + 1.5 * me.jitter_ms.max(0.0);
+    let rtt_denom = effective_rtt.powf(RTT_EXPONENT);
+    let health_weight = me.health.clamp(0.10, 1.0);
+    (((base_bw + explore_bonus) * health_weight) / rtt_denom, explore_bonus > 0.5)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PathDecision {
+    chosen: PathKind,
+    used_explore: bool,
+}
+
+fn decide_dual_path(v4: &PathSnapshot, v6: &PathSnapshot, now: Instant) -> PathDecision {
+    let v4_allowed = v4.is_under_ramp_cap();
+    let v6_allowed = v6.is_under_ramp_cap();
+
+    if v4_allowed && !v6_allowed {
+        return PathDecision {
+            chosen: PathKind::V4,
+            used_explore: false,
+        };
+    }
+    if v6_allowed && !v4_allowed {
+        return PathDecision {
+            chosen: PathKind::V6,
+            used_explore: false,
+        };
+    }
+
+    let (score_v4, exp_v4) = path_score(v4, v6, now);
+    let (score_v6, exp_v6) = path_score(v6, v4, now);
+
+    if score_v4 >= score_v6 {
+        PathDecision {
+            chosen: PathKind::V4,
+            used_explore: exp_v4,
+        }
+    } else {
+        PathDecision {
+            chosen: PathKind::V6,
+            used_explore: exp_v6,
+        }
+    }
+}
+
+struct OpenStreamGuard {
+    open_streams: Arc<AtomicUsize>,
+}
+
+impl OpenStreamGuard {
+    fn new(open_streams: Arc<AtomicUsize>) -> Self {
+        open_streams.fetch_add(1, Ordering::Relaxed);
+        Self { open_streams }
+    }
+}
+
+impl Drop for OpenStreamGuard {
+    fn drop(&mut self) {
+        self.open_streams.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+struct DualSlots {
+    v4: Option<Arc<ActivePath>>,
+    v6: Option<Arc<ActivePath>>,
+}
+
+struct SharedState {
+    mode: TunnelMode,
+    stripe: bool,
+    stripe_hub: Arc<StripeHub>,
+    uplink: Arc<UplinkLimiter>,
+    slots: RwLock<DualSlots>,
+    ready_notify: Notify,
+    both_down_notify: Notify,
+}
+
+impl SharedState {
+    fn new(mode: TunnelMode, stripe: bool) -> Self {
+        Self {
+            mode,
+            stripe,
+            stripe_hub: Arc::new(StripeHub::new()),
+            uplink: Arc::new(UplinkLimiter::new()),
+            slots: RwLock::new(DualSlots { v4: None, v6: None }),
+            ready_notify: Notify::new(),
+            both_down_notify: Notify::new(),
+        }
+    }
+
+    async fn has_any_active(&self) -> bool {
+        let guard = self.slots.read().await;
+        guard.v4.is_some() || guard.v6.is_some()
+    }
+
+    async fn is_other_active(&self, kind: PathKind) -> bool {
+        let guard = self.slots.read().await;
+        match kind {
+            PathKind::V4 => guard.v6.is_some(),
+            PathKind::V6 => guard.v4.is_some(),
+        }
+    }
+
+    /// Used by Failover mode: atomically replace active tunnel and clear the other slot.
+    async fn set_active_exclusive(&self, path: Arc<ActivePath>) {
+        let mut guard = self.slots.write().await;
+        match path.kind {
+            PathKind::V4 => {
+                guard.v4 = Some(path);
+                guard.v6 = None;
+            }
+            PathKind::V6 => {
+                guard.v6 = Some(path);
+                guard.v4 = None;
+            }
+        }
+        self.ready_notify.notify_waiters();
+    }
+
+    /// Used by DualActive mode: set only the specified path slot.
+    async fn set_path(&self, path: Arc<ActivePath>) {
+        let mut guard = self.slots.write().await;
+        match path.kind {
+            PathKind::V4 => guard.v4 = Some(path),
+            PathKind::V6 => guard.v6 = Some(path),
+        }
+        self.ready_notify.notify_waiters();
+    }
+
+    async fn clear_path_if_same(&self, kind: PathKind, stable_id: usize) -> bool {
+        let mut guard = self.slots.write().await;
+        let slot = match kind {
+            PathKind::V4 => &mut guard.v4,
+            PathKind::V6 => &mut guard.v6,
+        };
+        if let Some(cur) = slot.as_ref() {
+            if cur.stable_id == stable_id {
+                *slot = None;
+            }
+        }
+        let any_left = guard.v4.is_some() || guard.v6.is_some();
+        if !any_left {
+            self.both_down_notify.notify_waiters();
+        }
+        any_left
+    }
+
+    async fn clear_all(&self) {
+        let mut guard = self.slots.write().await;
+        guard.v4 = None;
+        guard.v6 = None;
+        self.both_down_notify.notify_waiters();
+    }
+
+    /// Select preferred path and optional backup path for a new TPROXY stream.
+    async fn select_paths(&self) -> Option<(Arc<ActivePath>, Option<Arc<ActivePath>>)> {
+        let guard = self.slots.read().await;
+        match (&guard.v4, &guard.v6) {
+            (Some(v4), Some(v6)) => {
+                let now = Instant::now();
+                let s4 = v4.snapshot(now);
+                let s6 = v6.snapshot(now);
+                let dec = decide_dual_path(&s4, &s6, now);
+                let (chosen, backup) = match dec.chosen {
+                    PathKind::V4 => (v4.clone(), v6.clone()),
+                    PathKind::V6 => (v6.clone(), v4.clone()),
+                };
+                {
+                    let mut m = chosen.metrics.lock().unwrap();
+                    m.record_open(now);
+                    if dec.used_explore {
+                        m.last_explore_at = Some(now);
+                    }
+                }
+                Some((chosen, Some(backup)))
+            }
+            (Some(v4), None) => {
+                let now = Instant::now();
+                v4.metrics.lock().unwrap().record_open(now);
+                Some((v4.clone(), None))
+            }
+            (None, Some(v6)) => {
+                let now = Instant::now();
+                v6.metrics.lock().unwrap().record_open(now);
+                Some((v6.clone(), None))
+            }
+            (None, None) => None,
+        }
+    }
+}
+
+struct NftController {
+    script: Option<PathBuf>,
+    enabled: AsyncMutex<bool>,
+}
+
+impl NftController {
+    fn new(script: Option<PathBuf>) -> Self {
+        Self {
+            script,
+            enabled: AsyncMutex::new(false),
+        }
+    }
+
+    async fn force_disable(&self) {
+        let mut guard = self.enabled.lock().await;
+        run_nft_script(&self.script, "disable").await;
+        *guard = false;
+    }
+
+    async fn sync_with_state(&self, state: &SharedState) {
+        let mut guard = self.enabled.lock().await;
+        let want = state.has_any_active().await;
+        if want && !*guard {
+            run_nft_script(&self.script, "enable").await;
+            *guard = true;
+        } else if !want && *guard {
+            run_nft_script(&self.script, "disable").await;
+            *guard = false;
+        }
+    }
+}
+
+fn build_client_config() -> Result<ClientConfig> {
+    build_client_config_with_transport(build_client_transport_config())
+}
+
+fn build_asym_client_config() -> Result<ClientConfig> {
+    build_client_config_with_transport(build_asym_transport_config())
+}
+
+fn build_client_config_with_transport(
+    transport: Arc<quinn::TransportConfig>,
+) -> Result<ClientConfig> {
+    let mut roots = rustls::RootCertStore::empty();
+    roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+
+    let mut tls_cfg = rustls::ClientConfig::builder_with_provider(crypto_provider())
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .map_err(|e| anyhow!("build TLS13 client config: {}", e))?
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    tls_cfg.alpn_protocols = vec![ALPN_H3.to_vec()];
+
+    let quic_tls = QuicClientConfig::try_from(tls_cfg)
+        .map_err(|e| anyhow!("build QUIC client TLS config: {}", e))?;
+    let mut cfg = ClientConfig::new(Arc::new(quic_tls));
+    cfg.transport_config(transport);
+    Ok(cfg)
+}
+
+fn pick_port(min_port: u16, max_port: u16) -> u16 {
+    if min_port == max_port {
+        min_port
+    } else {
+        rand::thread_rng().gen_range(min_port..=max_port)
+    }
+}
+
+async fn run_nft_script(script: &Option<PathBuf>, action: &str) {
+    let Some(path) = script else { return };
+    match Command::new(path).arg(action).output().await {
+        Ok(out) if out.status.success() => {
+            eprintln!("INFO nft script {} {} succeeded", path.display(), action);
+        }
+        Ok(out) => {
+            eprintln!(
+                "ERROR nft script {} {} failed (code {:?}): {}",
+                path.display(),
+                action,
+                out.status.code(),
+                String::from_utf8_lossy(&out.stderr).trim()
+            );
+        }
+        Err(e) => {
+            eprintln!("ERROR failed to run nft script {}: {}", path.display(), e);
+        }
+    }
+}
+
+struct HeartbeatClient {
+    send: quinn::SendStream,
+    recv: quinn::RecvStream,
+    buf: [u8; 9],
+    filled: usize,
+    next_seq: u64,
+}
+
+impl HeartbeatClient {
+    fn new(send: quinn::SendStream, recv: quinn::RecvStream) -> Self {
+        Self {
+            send,
+            recv,
+            buf: [0u8; 9],
+            filled: 0,
+            next_seq: 1,
+        }
+    }
+
+    async fn join_group(&mut self, group_id: [u8; GROUP_ID_LEN]) -> Result<()> {
+        let mut msg = [0u8; 1 + GROUP_ID_LEN];
+        msg[0] = CTRL_JOIN_GROUP;
+        msg[1..].copy_from_slice(&group_id);
+        tokio::time::timeout(Duration::from_secs(3), self.send.write_all(&msg))
+            .await
+            .context("join_group write timeout")??;
+        Ok(())
+    }
+
+    async fn ping(&mut self, timeout: Duration) -> Result<u64> {
+        let seq = self.next_seq;
+        self.next_seq = self.next_seq.wrapping_add(1);
+        let start = Instant::now();
+        let deadline = tokio::time::Instant::now() + timeout;
+
+        let mut ping = [0u8; 9];
+        ping[0] = CTRL_PING;
+        ping[1..9].copy_from_slice(&seq.to_be_bytes());
+        tokio::time::timeout_at(deadline, self.send.write_all(&ping))
+            .await
+            .context("heartbeat write timeout")??;
+
+        loop {
+            while self.filled < 9 {
+                let n = tokio::time::timeout_at(
+                    deadline,
+                    self.recv.read(&mut self.buf[self.filled..]),
+                )
+                .await
+                .context("heartbeat read timeout")??
+                .ok_or_else(|| anyhow!("heartbeat stream closed by peer"))?;
+                if n == 0 {
+                    bail!("heartbeat stream EOF");
+                }
+                self.filled += n;
+            }
+            self.filled = 0;
+
+            if self.buf[0] != CTRL_PONG {
+                bail!("unexpected heartbeat reply 0x{:02x}", self.buf[0]);
+            }
+            let echo_seq = u64::from_be_bytes(self.buf[1..9].try_into().unwrap());
+            if echo_seq == seq {
+                return Ok(start.elapsed().as_millis() as u64);
+            }
+            if echo_seq < seq {
+                continue;
+            }
+            bail!(
+                "heartbeat sequence mismatch (got {}, expected {})",
+                echo_seq,
+                seq
+            );
+        }
+    }
+}
+
+struct ConnectedSession {
+    conn: Connection,
+    hb: HeartbeatClient,
+    addr: SocketAddr,
+    init_rtt_ms: u64,
+}
+
+async fn dial_and_auth(
+    ep: &Endpoint,
+    ip: IpAddr,
+    port_range: (u16, u16),
+    sni: &str,
+    psk: [u8; PSK_LEN],
+    timeout: Duration,
+) -> Result<ConnectedSession> {
+    let port = pick_port(port_range.0, port_range.1);
+    let addr = SocketAddr::new(ip, port);
+
+    let connecting = ep
+        .connect(addr, sni)
+        .with_context(|| format!("start QUIC connect to {}", addr))?;
+    let conn = tokio::time::timeout(timeout, connecting)
+        .await
+        .with_context(|| format!("QUIC handshake timeout to {}", addr))?
+        .with_context(|| format!("QUIC handshake error to {}", addr))?;
+
+    let (mut ctrl_send, mut ctrl_recv) =
+        tokio::time::timeout(Duration::from_secs(3), conn.open_bi())
+            .await
+            .context("open control stream timeout")??;
+
+    let mut auth = [0u8; 4 + PSK_LEN];
+    auth[..4].copy_from_slice(&CTRL_MAGIC);
+    auth[4..].copy_from_slice(&psk);
+    ctrl_send.write_all(&auth).await?;
+
+    let mut resp = [0u8; 1];
+    tokio::time::timeout(Duration::from_secs(3), ctrl_recv.read_exact(&mut resp))
+        .await
+        .context("auth response timeout")??;
+    if resp[0] != CTRL_AUTH_OK {
+        conn.close(VarInt::from_u32(0), b"");
+        bail!("auth rejected by {}", addr);
+    }
+
+    let mut hb = HeartbeatClient::new(ctrl_send, ctrl_recv);
+    let rtt = hb
+        .ping(Duration::from_secs(4))
+        .await
+        .with_context(|| format!("initial heartbeat failed on {}", addr))?;
+    eprintln!("INFO QUIC connected and verified {} (rtt={}ms)", addr, rtt);
+
+    Ok(ConnectedSession {
+        conn,
+        hb,
+        addr,
+        init_rtt_ms: rtt,
+    })
+}
+
+enum ProbeOutcome {
+    Passed(ConnectedSession),
+    DialFailed(anyhow::Error),
+    ProbationFailed(anyhow::Error),
+}
+
+async fn run_probation(
+    sess: &mut ConnectedSession,
+    pings: u32,
+    interval: Duration,
+    timeout: Duration,
+    label: &str,
+) -> Result<()> {
+    eprintln!(
+        "INFO {} {} passed initial handshake; starting {}s probation ({} checks)",
+        label,
+        sess.addr,
+        pings as u64 * interval.as_secs(),
+        pings
+    );
+
+    for step in 1..=pings {
+        tokio::select! {
+            _ = sess.conn.closed() => {
+                bail!("connection closed during probation {}/{}", step, pings);
+            }
+            _ = tokio::time::sleep(interval) => {}
+        }
+
+        match sess.hb.ping(timeout).await {
+            Ok(rtt) => {
+                sess.init_rtt_ms = rtt;
+            }
+            Err(e) => {
+                sess.conn.close(VarInt::from_u32(0), b"probation_fail");
+                bail!("probation check {}/{} failed: {:#}", step, pings, e);
+            }
+        }
+    }
+    Ok(())
+}
+
+async fn probe_and_probate_primary(
+    ep_v4: Endpoint,
+    primary: Ipv4Addr,
+    port_range: (u16, u16),
+    sni: String,
+    psk: [u8; PSK_LEN],
+) -> ProbeOutcome {
+    let mut sess = match dial_and_auth(
+        &ep_v4,
+        IpAddr::V4(primary),
+        port_range,
+        &sni,
+        psk,
+        Duration::from_secs(4),
+    )
+    .await
+    {
+        Ok(s) => s,
+        Err(e) => return ProbeOutcome::DialFailed(e),
+    };
+
+    if let Err(e) = run_probation(
+        &mut sess,
+        IPV4_PROBATION_PINGS,
+        IPV4_PROBATION_INTERVAL,
+        IPV4_PROBATION_TIMEOUT,
+        "primary IPv4",
+    )
+    .await
+    {
+        return ProbeOutcome::ProbationFailed(e);
+    }
+
+    ProbeOutcome::Passed(sess)
+}
+
+async fn monitor_heartbeat(
+    conn: Connection,
+    mut hb: HeartbeatClient,
+    desc: String,
+    metrics: Option<Arc<StdMutex<PathMetrics>>>,
+) {
+    let mut consecutive_misses = 0u32;
+
+    loop {
+        let wait = if consecutive_misses == 0 {
+            HB_INTERVAL_OK
+        } else {
+            HB_INTERVAL_MISS
+        };
+        tokio::select! {
+            _ = conn.closed() => {
+                eprintln!("WARN QUIC connection {} closed by transport", desc);
+                break;
+            }
+            _ = tokio::time::sleep(wait) => {}
+        }
+
+        tokio::select! {
+            _ = conn.closed() => {
+                eprintln!("WARN QUIC connection {} closed by transport", desc);
+                break;
+            }
+            res = hb.ping(HB_TIMEOUT) => {
+                match res {
+                    Ok(rtt) => {
+                        if consecutive_misses > 0 {
+                            eprintln!(
+                                "INFO heartbeat recovered on {} after {} miss(es) (rtt={}ms)",
+                                desc, consecutive_misses, rtt
+                            );
+                        }
+                        consecutive_misses = 0;
+                        if let Some(m) = &metrics {
+                            m.lock().unwrap().record_hb_ok(rtt);
+                        }
+                    }
+                    Err(e) => {
+                        consecutive_misses += 1;
+                        if let Some(m) = &metrics {
+                            m.lock().unwrap().record_hb_miss(consecutive_misses);
+                        }
+                        eprintln!(
+                            "WARN heartbeat miss {}/{} on {}: {:#}",
+                            consecutive_misses, HB_MAX_MISSES, desc, e
+                        );
+                        if consecutive_misses >= HB_MAX_MISSES {
+                            conn.close(VarInt::from_u32(0), b"hb_timeout");
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+async fn run_path_telemetry(path: Arc<ActivePath>, ramp_secs: u64) {
+    let mut prev_stats = path.conn.stats();
+    let mut prev_tick = Instant::now();
+
+    loop {
+        tokio::select! {
+            _ = path.conn.closed() => break,
+            _ = tokio::time::sleep(Duration::from_millis(TELEMETRY_TICK_MS)) => {}
+        }
+
+        let now = Instant::now();
+        let dt = now.duration_since(prev_tick).as_secs_f64().max(0.1);
+        prev_tick = now;
+
+        let stats = path.conn.stats();
+        let d_rx = stats.udp_rx.bytes.saturating_sub(prev_stats.udp_rx.bytes);
+        let d_tx = stats.udp_tx.bytes.saturating_sub(prev_stats.udp_tx.bytes);
+        let d_sent = stats
+            .path
+            .sent_packets
+            .saturating_sub(prev_stats.path.sent_packets);
+        let d_lost = stats
+            .path
+            .lost_packets
+            .saturating_sub(prev_stats.path.lost_packets);
+        let d_bh = stats
+            .path
+            .black_holes_detected
+            .saturating_sub(prev_stats.path.black_holes_detected);
+        prev_stats = stats;
+
+        let inst_rx_mbps = (d_rx as f64 * 8.0) / (dt * 1_000_000.0);
+        let inst_tx_mbps = (d_tx as f64 * 8.0) / (dt * 1_000_000.0);
+        let loss_rate = if d_sent >= 8 {
+            d_lost as f64 / d_sent as f64
+        } else {
+            0.0
+        };
+        let conn_rtt_ms = if d_rx > 0 || d_tx > 0 {
+            Some(stats.path.rtt.as_secs_f64() * 1000.0)
+        } else {
+            None
+        };
+        let busy = path.sample_busy_streams();
+
+        let sample = TelemetrySample {
+            dt_secs: dt,
+            inst_rx_mbps,
+            inst_tx_mbps,
+            conn_rtt_ms,
+            loss_rate,
+            black_holes: d_bh,
+            busy_streams: busy,
+            ramp_secs,
+            now,
+        };
+        path.metrics.lock().unwrap().update_telemetry(&sample);
+    }
+}
+
+async fn run_dual_stats_logger(state: Arc<SharedState>) {
+    loop {
+        tokio::time::sleep(Duration::from_secs(60)).await;
+        let (v4_opt, v6_opt) = {
+            let g = state.slots.read().await;
+            (g.v4.clone(), g.v6.clone())
+        };
+
+        let fmt_slot = |p: &Option<Arc<ActivePath>>| -> (String, bool) {
+            match p {
+                None => ("DOWN".to_string(), false),
+                Some(ap) => {
+                    let m = ap.metrics.lock().unwrap();
+                    let open = ap.open_streams.load(Ordering::Relaxed);
+                    let busy = ap.busy_streams.load(Ordering::Relaxed);
+                    let active =
+                        m.rx_mbps >= 0.2 || m.tx_mbps >= 0.2 || open > 0 || m.ramp_progress < 0.999;
+                    let s = format!(
+                        "UP rtt={:.0}ms(base={:.0}) rx={:.1}M est={:.0}M st={}/{} ramp={:.0}% hp={:.2}",
+                        m.rtt_ms,
+                        m.base_rtt_ms,
+                        m.rx_mbps,
+                        m.est_bw_mbps,
+                        busy,
+                        open,
+                        m.ramp_progress * 100.0,
+                        m.health
+                    );
+                    (s, active)
+                }
+            }
+        };
+
+        let (s4, a4) = fmt_slot(&v4_opt);
+        let (s6, a6) = fmt_slot(&v6_opt);
+        if a4 || a6 {
+            eprintln!(
+                "INFO dual-active stats: v4=[{}] v6=[{}] up_cap={:.0}M",
+                s4,
+                s6,
+                state.uplink.current_rate_mbps()
+            );
+        }
+    }
+}
+
+/// 250ms background controller feeding live RTT inflation into the shared dynamic
+/// `UplinkLimiter`. Uses `min(delta_v4, delta_v6)` when both paths are UP so shared
+/// WAN uplink bufferbloat is detected immediately while ignoring single-path remote jitter.
+async fn run_uplink_controller(state: Arc<SharedState>) {
+    const TICK_MS: u64 = 250;
+    let mut last = Instant::now();
+    loop {
+        tokio::time::sleep(Duration::from_millis(TICK_MS)).await;
+        let now = Instant::now();
+        let dt = now.duration_since(last).as_secs_f64();
+        last = now;
+
+        let (v4_opt, v6_opt) = {
+            let g = state.slots.read().await;
+            (g.v4.clone(), g.v6.clone())
+        };
+
+        let delta_and_rtt = |ap: &Arc<ActivePath>| -> (f64, f64) {
+            let cur_ms = ap.conn.rtt().as_secs_f64() * 1000.0;
+            let base_ms = ap.metrics.lock().unwrap().base_rtt_ms;
+            ((cur_ms - base_ms).max(0.0), (cur_ms / 1000.0).max(0.02))
+        };
+
+        let (shared_delta, max_delta, min_rtt_secs, dual_paths) = match (&v4_opt, &v6_opt) {
+            (Some(a), Some(b)) => {
+                let (d4, r4) = delta_and_rtt(a);
+                let (d6, r6) = delta_and_rtt(b);
+                (d4.min(d6), d4.max(d6), r4.min(r6), true)
+            }
+            (Some(a), None) | (None, Some(a)) => {
+                let (d, r) = delta_and_rtt(a);
+                (d, d, r, false)
+            }
+            (None, None) => (0.0, 0.0, 0.25, false),
+        };
+
+        state
+            .uplink
+            .on_tick(dt, min_rtt_secs, shared_delta, max_delta, dual_paths);
+    }
+}
+
+#[derive(Clone)]
+struct AsymV4Opts {
+    fallback_v6: Ipv6Addr,
+    obfs: bool,
+}
+
+struct AsymActiveHandle {
+    ep: Endpoint,
+    sock: Arc<AsymClientSocket>,
+    server_v4: SocketAddr,
+}
+
+async fn dial_asym_v4(
+    primary_v4: Ipv4Addr,
+    fallback_v6: Ipv6Addr,
+    port_range: (u16, u16),
+    sni: &str,
+    psk: [u8; PSK_LEN],
+    obfs: bool,
+) -> Result<(ConnectedSession, AsymActiveHandle)> {
+    let port = pick_port(port_range.0, port_range.1);
+    let server_v4 = SocketAddr::new(IpAddr::V4(primary_v4), port);
+    let server_v6 = SocketAddr::new(IpAddr::V6(fallback_v6), port);
+
+    let mut sid = [0u8; 6];
+    rand::RngCore::fill_bytes(&mut rand::thread_rng(), &mut sid);
+
+    let runtime: Arc<dyn quinn::Runtime> = Arc::new(quinn::TokioRuntime);
+    let obfs_key = obfs.then_some(&psk);
+
+    let udp_v4 = bind_udp_socket(
+        SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0)),
+        None,
+    )?;
+    let sock_v4 = wrap_udp_socket(udp_v4, &runtime, obfs_key)?;
+
+    let udp_v6 = bind_udp_socket(
+        SocketAddr::V6(SocketAddrV6::new(Ipv6Addr::UNSPECIFIED, 0, 0, 0)),
+        Some(true),
+    )?;
+    let sock_v6 = wrap_udp_socket(udp_v6, &runtime, obfs_key)?;
+
+    let asym_sock = Arc::new(AsymClientSocket::new(
+        psk, sid, server_v6, sock_v6, sock_v4,
+    ));
+    let mut ep = Endpoint::new_with_abstract_socket(
+        EndpointConfig::default(),
+        None,
+        asym_sock.clone(),
+        runtime,
+    )?;
+    ep.set_default_client_config(build_asym_client_config()?);
+
+    // Send 1 IPv4 punch packet (retry at most once if lost -> <= 2 of 5 upstream allowance)
+    let ack_notify = asym_sock.punch_ack_notify();
+    let mut punched = false;
+    for attempt in 0u8..2 {
+        let notified = ack_notify.notified();
+        asym_sock
+            .send_punch_cur(server_v4, attempt)
+            .context("send asym-v4 punch packet")?;
+        if tokio::time::timeout(Duration::from_millis(1500), notified)
+            .await
+            .is_ok()
+        {
+            punched = true;
+            break;
+        }
+    }
+    if !punched {
+        ep.close(VarInt::from_u32(0), b"punch_timeout");
+        bail!("asym-v4 punch ACK timeout from {}", server_v4);
+    }
+
+    let sess = match dial_and_auth(
+        &ep,
+        IpAddr::V4(primary_v4),
+        (port, port),
+        sni,
+        psk,
+        Duration::from_secs(5),
+    )
+    .await
+    {
+        Ok(s) => s,
+        Err(e) => {
+            ep.close(VarInt::from_u32(0), b"asym_dial_fail");
+            return Err(e);
+        }
+    };
+
+    Ok((
+        sess,
+        AsymActiveHandle {
+            ep,
+            sock: asym_sock,
+            server_v4,
+        },
+    ))
+}
+
+async fn run_asym_nat_rotator(
+    sock: Arc<AsymClientSocket>,
+    server_v4: SocketAddr,
+    psk: [u8; PSK_LEN],
+    obfs: bool,
+) {
+    let runtime: Arc<dyn quinn::Runtime> = Arc::new(quinn::TokioRuntime);
+    let obfs_key = obfs.then_some(&psk);
+    let mut seq = 1u8;
+
+    loop {
+        tokio::time::sleep(ASYM_ROTATE_INTERVAL).await;
+        seq = seq.wrapping_add(1);
+        let udp_v4 = match bind_udp_socket(
+            SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0)),
+            None,
+        ) {
+            Ok(u) => u,
+            Err(e) => {
+                eprintln!("WARN asym-v4 failed to bind rotation socket: {:#}", e);
+                continue;
+            }
+        };
+        // Send the 1-packet punch on the raw std UdpSocket before wrapping with Tokio AsyncFd,
+        // avoiding spurious WouldBlock on freshly registered non-blocking fds.
+        let pkt = encode_header(&psk, KIND_PUNCH, seq, sock.session_id());
+        if let Err(e) = udp_v4.send_to(&pkt, server_v4) {
+            eprintln!("WARN asym-v4 NAT port rotation punch send failed: {}", e);
+            continue;
+        }
+        match wrap_udp_socket(udp_v4, &runtime, obfs_key) {
+            Ok(new_v4) => {
+                sock.install_rotated_v4(new_v4);
+                eprintln!(
+                    "INFO asym-v4 rotated IPv4 NAT punch port (sid={:02x}{:02x} seq={})",
+                    sock.session_id()[0],
+                    sock.session_id()[1],
+                    seq
+                );
+                tokio::time::sleep(Duration::from_secs(ASYM_PREV_DRAIN_SECS)).await;
+                sock.clear_prev_v4();
+            }
+            Err(e) => {
+                eprintln!("WARN asym-v4 failed to wrap rotation socket: {:#}", e);
+            }
+        }
+    }
+}
+
+async fn wait_for_direct_v4_recovery(
+    ep_v4: Endpoint,
+    primary: Ipv4Addr,
+    port_range: (u16, u16),
+    sni: String,
+    psk: [u8; PSK_LEN],
+) -> ConnectedSession {
+    loop {
+        tokio::time::sleep(ASYM_DIRECT_PROBE_INTERVAL).await;
+        let port = pick_port(port_range.0, port_range.1);
+        let server_v4 = SocketAddr::new(IpAddr::V4(primary), port);
+        if !probe_direct_v4(psk, server_v4).await {
+            continue;
+        }
+        eprintln!(
+            "INFO asym-v4 direct recovery probe 6/6 passed on {}; attempting Make-Before-Break direct dial",
+            server_v4
+        );
+        let Ok(mut sess) = dial_and_auth(
+            &ep_v4,
+            IpAddr::V4(primary),
+            (port, port),
+            &sni,
+            psk,
+            Duration::from_secs(4),
+        )
+        .await
+        else {
+            continue;
+        };
+        if let Err(e) = run_probation(
+            &mut sess,
+            DUAL_PROBATION_PINGS,
+            DUAL_PROBATION_INTERVAL,
+            DUAL_PROBATION_TIMEOUT,
+            "v4-direct-recover",
+        )
+        .await
+        {
+            eprintln!("WARN v4 direct recovery probation failed: {:#}", e);
+            continue;
+        }
+        return sess;
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn supervise_dual_path(
+    kind: PathKind,
+    ep: Endpoint,
+    ip: IpAddr,
+    port_range: (u16, u16),
+    sni: String,
+    psk: [u8; PSK_LEN],
+    state: Arc<SharedState>,
+    nft: Arc<NftController>,
+    ramp_secs: u64,
+    probe_init_secs: u64,
+    probe_max_secs: u64,
+    asym_opts: Option<AsymV4Opts>,
+    group_id: [u8; GROUP_ID_LEN],
+) {
+    let init_probe = probe_init_secs.max(5);
+    let max_probe = probe_max_secs.max(init_probe);
+    let mut probe_secs = init_probe;
+    let mut had_failure = false;
+    let mut use_asym = false;
+    let mut pending_direct: Option<ConnectedSession> = None;
+    let mut last_est_bw: f64 = INITIAL_BW_EST_MBPS;
+
+    loop {
+        let mut asym_handle: Option<AsymActiveHandle> = None;
+        let from_pending_direct = pending_direct.is_some();
+
+        let mut sess = if let Some(s) = pending_direct.take() {
+            use_asym = false;
+            s
+        } else if use_asym {
+            let Some(ref aopts) = asym_opts else {
+                use_asym = false;
+                continue;
+            };
+            let IpAddr::V4(primary_v4) = ip else {
+                use_asym = false;
+                continue;
+            };
+            match dial_asym_v4(
+                primary_v4,
+                aopts.fallback_v6,
+                port_range,
+                &sni,
+                psk,
+                aopts.obfs,
+            )
+            .await
+            {
+                Ok((s, handle)) => {
+                    asym_handle = Some(handle);
+                    s
+                }
+                Err(e) => {
+                    had_failure = true;
+                    let other_up = state.is_other_active(kind).await;
+                    if !other_up {
+                        // If IPv6 is also down, return to direct mode on next attempt
+                        use_asym = false;
+                    }
+                    let wait_secs = if other_up {
+                        probe_secs
+                    } else {
+                        probe_secs.min(init_probe)
+                    };
+                    eprintln!(
+                        "WARN dual-active v4-asym dial failed ({:#}); next probe in {}s (other_up={})",
+                        e, wait_secs, other_up
+                    );
+                    tokio::select! {
+                        _ = tokio::time::sleep(Duration::from_secs(wait_secs)) => {}
+                        _ = state.both_down_notify.notified(), if other_up => {}
+                    }
+                    probe_secs = probe_secs.saturating_mul(2).min(max_probe);
+                    continue;
+                }
+            }
+        } else {
+            let dial_timeout = match kind {
+                PathKind::V4 => Duration::from_secs(4),
+                PathKind::V6 => Duration::from_secs(5),
+            };
+            match dial_and_auth(&ep, ip, port_range, &sni, psk, dial_timeout).await {
+                Ok(s) => s,
+                Err(e) => {
+                    had_failure = true;
+                    let other_up = state.is_other_active(kind).await;
+                    if asym_opts.is_some() && other_up {
+                        eprintln!(
+                            "INFO dual-active v4 direct dial failed ({:#}); switching immediately to asym-v4 (IPv6-Up / IPv4-Down)",
+                            e
+                        );
+                        use_asym = true;
+                        probe_secs = init_probe;
+                        continue;
+                    }
+                    let wait_secs = if other_up {
+                        probe_secs
+                    } else {
+                        probe_secs.min(init_probe)
+                    };
+                    eprintln!(
+                        "WARN dual-active {} dial failed ({:#}); next probe in {}s (other_up={})",
+                        kind.label(),
+                        e,
+                        wait_secs,
+                        other_up
+                    );
+                    tokio::select! {
+                        _ = tokio::time::sleep(Duration::from_secs(wait_secs)) => {}
+                        _ = state.both_down_notify.notified(), if other_up => {
+                            eprintln!(
+                                "INFO dual-active {} waking early because both paths are down",
+                                kind.label()
+                            );
+                        }
+                    }
+                    probe_secs = probe_secs.saturating_mul(2).min(max_probe);
+                    continue;
+                }
+            }
+        };
+
+        // If recovering after a failure while the other path is alive, run probation first
+        // (skip probation for already-probated Make-Before-Break direct recovery)
+        let other_up = state.is_other_active(kind).await;
+        if had_failure && other_up && asym_handle.is_none() && !use_asym && !from_pending_direct {
+            if let Err(e) = run_probation(
+                &mut sess,
+                DUAL_PROBATION_PINGS,
+                DUAL_PROBATION_INTERVAL,
+                DUAL_PROBATION_TIMEOUT,
+                kind.label(),
+            )
+            .await
+            {
+                if asym_opts.is_some() {
+                    eprintln!(
+                        "INFO dual-active v4 direct failed probation ({:#}); switching immediately to asym-v4",
+                        e
+                    );
+                    use_asym = true;
+                    probe_secs = init_probe;
+                    continue;
+                }
+                eprintln!(
+                    "WARN dual-active {} failed probation ({:#}); next probe in {}s",
+                    kind.label(),
+                    e,
+                    probe_secs
+                );
+                tokio::select! {
+                    _ = tokio::time::sleep(Duration::from_secs(probe_secs)) => {}
+                    _ = state.both_down_notify.notified() => {}
+                }
+                probe_secs = probe_secs.saturating_mul(2).min(max_probe);
+                continue;
+            }
+        }
+
+        let is_asym_now = asym_handle.is_some();
+        let initial_ramp = if from_pending_direct {
+            0.50
+        } else if is_asym_now {
+            RAMP_INITIAL_BOOT
+        } else if had_failure {
+            RAMP_INITIAL_RECOVERY
+        } else {
+            RAMP_INITIAL_BOOT
+        };
+        let initial_est_bw = if from_pending_direct || is_asym_now {
+            (last_est_bw * 0.85).max(INITIAL_BW_EST_MBPS)
+        } else {
+            INITIAL_BW_EST_MBPS
+        };
+
+        let desc = if is_asym_now {
+            format!("{}(dual-v4-asym)", sess.addr)
+        } else {
+            format!("{}(dual-{})", sess.addr, kind.label())
+        };
+        let active_path = Arc::new(ActivePath::new_with_bw(
+            kind,
+            sess.conn.clone(),
+            desc.clone(),
+            sess.init_rtt_ms,
+            initial_ramp,
+            initial_est_bw,
+        ));
+        let stable_id = active_path.stable_id;
+
+        eprintln!(
+            "INFO dual-active {} online: {} rtt={}ms initial_ramp={:.0}%",
+            if is_asym_now { "v4-asym" } else { kind.label() },
+            sess.addr,
+            sess.init_rtt_ms,
+            initial_ramp * 100.0
+        );
+
+        if state.stripe {
+            if let Err(e) = sess.hb.join_group(group_id).await {
+                eprintln!("WARN mp-stripe join_group failed on {}: {:#}", desc, e);
+            } else {
+                tokio::spawn(run_client_uni_acceptor(
+                    sess.conn.clone(),
+                    state.stripe_hub.clone(),
+                ));
+            }
+        }
+
+        state.set_path(active_path.clone()).await;
+        nft.sync_with_state(&state).await;
+
+        let connected_at = Instant::now();
+        let telem_task = tokio::spawn(run_path_telemetry(active_path.clone(), ramp_secs));
+
+        let mut rotated_to_direct = false;
+        if let Some(handle) = asym_handle {
+            let obfs_flag = asym_opts.as_ref().map(|a| a.obfs).unwrap_or(false);
+            let rot_task = tokio::spawn(run_asym_nat_rotator(
+                handle.sock.clone(),
+                handle.server_v4,
+                psk,
+                obfs_flag,
+            ));
+            let IpAddr::V4(primary_v4) = ip else {
+                unreachable!()
+            };
+            let direct_fut = wait_for_direct_v4_recovery(
+                ep.clone(),
+                primary_v4,
+                port_range,
+                sni.clone(),
+                psk,
+            );
+            tokio::pin!(direct_fut);
+
+            tokio::select! {
+                _ = monitor_heartbeat(
+                    sess.conn.clone(),
+                    sess.hb,
+                    desc,
+                    Some(active_path.metrics.clone()),
+                ) => {}
+                direct_sess = &mut direct_fut => {
+                    eprintln!(
+                        "INFO dual-active v4 Make-Before-Break switched back from asym-v4 to direct ({})",
+                        direct_sess.addr
+                    );
+                    pending_direct = Some(direct_sess);
+                    rotated_to_direct = true;
+                }
+            }
+
+            rot_task.abort();
+            telem_task.abort();
+            last_est_bw = active_path.metrics.lock().unwrap().est_bw_mbps;
+            if rotated_to_direct {
+                // Keep old asym endpoint draining existing streams in background for 15s,
+                // while new streams immediately take the direct session on next loop iteration.
+                let old_ep = handle.ep;
+                tokio::spawn(async move {
+                    tokio::time::sleep(Duration::from_secs(15)).await;
+                    old_ep.close(VarInt::from_u32(0), b"direct_upgrade");
+                });
+                probe_secs = init_probe;
+                continue;
+            }
+            handle.ep.close(VarInt::from_u32(0), b"asym_offline");
+        } else {
+            monitor_heartbeat(
+                sess.conn.clone(),
+                sess.hb,
+                desc,
+                Some(active_path.metrics.clone()),
+            )
+            .await;
+            telem_task.abort();
+            last_est_bw = active_path.metrics.lock().unwrap().est_bw_mbps;
+        }
+
+        let lived_secs = connected_at.elapsed().as_secs();
+        had_failure = true;
+
+        let any_left = state.clear_path_if_same(kind, stable_id).await;
+        nft.sync_with_state(&state).await;
+
+        if lived_secs >= DUAL_STABLE_RESET_SECS {
+            probe_secs = init_probe;
+        } else if lived_secs < DUAL_SHORT_LIVED_SECS {
+            probe_secs = probe_secs.saturating_mul(2).min(max_probe);
+        }
+
+        // If a Direct v4 session just dropped while IPv6 is up and asym-v4 is enabled,
+        // immediately try Asym without waiting 20s!
+        if !is_asym_now && asym_opts.is_some() && any_left {
+            eprintln!(
+                "WARN dual-active v4 direct offline after {}s; immediately switching to asym-v4",
+                lived_secs
+            );
+            use_asym = true;
+            probe_secs = init_probe;
+            continue;
+        }
+
+        let wait_secs = if any_left {
+            probe_secs
+        } else {
+            eprintln!(
+                "WARN dual-active both paths down; TPROXY disabled (fallback awg0); retrying {} in {}s",
+                kind.label(),
+                init_probe
+            );
+            init_probe
+        };
+
+        eprintln!(
+            "WARN dual-active {} offline after {}s; next probe in {}s",
+            if is_asym_now { "v4-asym" } else { kind.label() },
+            lived_secs,
+            wait_secs
+        );
+
+        tokio::select! {
+            _ = tokio::time::sleep(Duration::from_secs(wait_secs)) => {}
+            _ = state.both_down_notify.notified(), if any_left => {
+                eprintln!(
+                    "INFO dual-active {} waking early because other path also dropped",
+                    kind.label()
+                );
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn manage_dual_active(
+    ep_v4: Endpoint,
+    ep_v6: Endpoint,
+    state: Arc<SharedState>,
+    nft: Arc<NftController>,
+    sni: String,
+    primary: Ipv4Addr,
+    fallback: Ipv6Addr,
+    port_range: (u16, u16),
+    psk: [u8; PSK_LEN],
+    ramp_secs: u64,
+    probe_init_secs: u64,
+    probe_max_secs: u64,
+    asym_v4: bool,
+    obfs: bool,
+) {
+    eprintln!(
+        "INFO starting dual-active manager (ramp={}s probe_init={}s probe_max={}s asym_v4={} stripe={})",
+        ramp_secs, probe_init_secs, probe_max_secs, asym_v4, state.stripe
+    );
+
+    let mut group_id = [0u8; GROUP_ID_LEN];
+    rand::RngCore::fill_bytes(&mut rand::thread_rng(), &mut group_id);
+
+    let v4_asym_opts = asym_v4.then_some(AsymV4Opts {
+        fallback_v6: fallback,
+        obfs,
+    });
+
+    let v4_fut = supervise_dual_path(
+        PathKind::V4,
+        ep_v4,
+        IpAddr::V4(primary),
+        port_range,
+        sni.clone(),
+        psk,
+        state.clone(),
+        nft.clone(),
+        ramp_secs,
+        probe_init_secs,
+        probe_max_secs,
+        v4_asym_opts,
+        group_id,
+    );
+    let v6_fut = supervise_dual_path(
+        PathKind::V6,
+        ep_v6,
+        IpAddr::V6(fallback),
+        port_range,
+        sni,
+        psk,
+        state.clone(),
+        nft,
+        ramp_secs,
+        probe_init_secs,
+        probe_max_secs,
+        None,
+        group_id,
+    );
+    let log_fut = run_dual_stats_logger(state);
+
+    tokio::join!(v4_fut, v6_fut, log_fut);
+}
+
+pub async fn run_client(opts: ClientOpts) -> Result<()> {
+    let psk = load_psk(&opts.psk_file)?;
+    let port_range = parse_port_range(&opts.ports)?;
+    let client_cfg = build_client_config()?;
+
+    let runtime: Arc<dyn quinn::Runtime> = Arc::new(quinn::TokioRuntime);
+    let obfs_key = opts.obfs.then_some(&psk);
+
+    let udp_v4 = bind_udp_socket(SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0)), None)?;
+    let sock_v4 = wrap_udp_socket(udp_v4, &runtime, obfs_key)?;
+    let mut ep_v4 = Endpoint::new_with_abstract_socket(
+        EndpointConfig::default(),
+        None,
+        sock_v4,
+        runtime.clone(),
+    )?;
+    ep_v4.set_default_client_config(client_cfg.clone());
+
+    let udp_v6 = bind_udp_socket(
+        SocketAddr::V6(SocketAddrV6::new(Ipv6Addr::UNSPECIFIED, 0, 0, 0)),
+        Some(true),
+    )?;
+    let sock_v6 = wrap_udp_socket(udp_v6, &runtime, obfs_key)?;
+    let mut ep_v6 = Endpoint::new_with_abstract_socket(
+        EndpointConfig::default(),
+        None,
+        sock_v6,
+        runtime,
+    )?;
+    ep_v6.set_default_client_config(client_cfg);
+
+    let listener_v4 = bind_tproxy_v4(opts.tproxy_v4)?;
+    let listener_v6 = bind_tproxy_v6(opts.tproxy_v6)?;
+    eprintln!(
+        "INFO quic-pep client TPROXY bound mode={:?} v4={} v6={} primary={} fallback={} ports={} obfs={}",
+        opts.mode, opts.tproxy_v4, opts.tproxy_v6, opts.primary, opts.fallback, opts.ports, opts.obfs
+    );
+
+    let nft = Arc::new(NftController::new(opts.nft_script.clone()));
+    // Ensure clean state on startup (awg0 handles traffic until QUIC is verified up)
+    nft.force_disable().await;
+
+    let state = Arc::new(SharedState::new(opts.mode, opts.stripe));
+    let state_up = state.clone();
+    tokio::spawn(async move {
+        run_uplink_controller(state_up).await;
+    });
+    let state_v4 = state.clone();
+    tokio::spawn(async move {
+        accept_loop(listener_v4, state_v4, false).await;
+    });
+    let state_v6 = state.clone();
+    tokio::spawn(async move {
+        accept_loop(listener_v6, state_v6, true).await;
+    });
+
+    let mut sigterm =
+        tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+
+    let manager_fut = async {
+        match opts.mode {
+            TunnelMode::Failover => {
+                manage_tunnels_failover(
+                    ep_v4.clone(),
+                    ep_v6.clone(),
+                    state.clone(),
+                    nft.clone(),
+                    opts.sni.clone(),
+                    opts.primary,
+                    opts.fallback,
+                    port_range,
+                    psk,
+                    opts.primary_probe_secs,
+                    opts.backoff_init_secs,
+                    opts.backoff_max_secs,
+                )
+                .await;
+            }
+            TunnelMode::DualActive => {
+                manage_dual_active(
+                    ep_v4.clone(),
+                    ep_v6.clone(),
+                    state.clone(),
+                    nft.clone(),
+                    opts.sni.clone(),
+                    opts.primary,
+                    opts.fallback,
+                    port_range,
+                    psk,
+                    opts.ramp_secs,
+                    opts.probe_init_secs,
+                    opts.probe_max_secs,
+                    opts.asym_v4,
+                    opts.obfs,
+                )
+                .await;
+            }
+        }
+    };
+
+    tokio::select! {
+        _ = manager_fut => {}
+        _ = sigterm.recv() => {
+            eprintln!("INFO received SIGTERM, disabling TPROXY and shutting down");
+        }
+        _ = tokio::signal::ctrl_c() => {
+            eprintln!("INFO received SIGINT, disabling TPROXY and shutting down");
+        }
+    }
+
+    state.clear_all().await;
+    nft.force_disable().await;
+    ep_v4.close(VarInt::from_u32(0), b"");
+    ep_v6.close(VarInt::from_u32(0), b"");
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn manage_tunnels_failover(
+    ep_v4: Endpoint,
+    ep_v6: Endpoint,
+    state: Arc<SharedState>,
+    nft: Arc<NftController>,
+    sni: String,
+    primary: Ipv4Addr,
+    fallback: Ipv6Addr,
+    port_range: (u16, u16),
+    psk: [u8; PSK_LEN],
+    primary_probe_secs: u64,
+    backoff_init_secs: u64,
+    backoff_max_secs: u64,
+) {
+    let mut backoff_secs = backoff_init_secs;
+    let mut v4_probe_secs = primary_probe_secs;
+    let v4_probe_max_secs = IPV4_PROBE_MAX_SECS.max(primary_probe_secs);
+
+    loop {
+        // Attempt primary (IPv4) first, then fallback (IPv6)
+        let session = match dial_and_auth(
+            &ep_v4,
+            IpAddr::V4(primary),
+            port_range,
+            &sni,
+            psk,
+            Duration::from_secs(4),
+        )
+        .await
+        {
+            Ok(s) => Some((s, true)),
+            Err(e4) => {
+                eprintln!("WARN primary IPv4 dial failed: {:#}; trying fallback IPv6", e4);
+                match dial_and_auth(
+                    &ep_v6,
+                    IpAddr::V6(fallback),
+                    port_range,
+                    &sni,
+                    psk,
+                    Duration::from_secs(5),
+                )
+                .await
+                {
+                    Ok(s) => Some((s, false)),
+                    Err(e6) => {
+                        eprintln!("WARN fallback IPv6 dial failed: {:#}", e6);
+                        None
+                    }
+                }
+            }
+        };
+
+        let Some((mut cur_sess, mut is_primary)) = session else {
+            state.clear_all().await;
+            nft.sync_with_state(&state).await;
+            eprintln!(
+                "WARN both QUIC paths unavailable; traffic on awg0; next probe in {}s",
+                backoff_secs
+            );
+            tokio::time::sleep(Duration::from_secs(backoff_secs)).await;
+            backoff_secs = (backoff_secs.saturating_mul(2)).min(backoff_max_secs);
+            continue;
+        };
+
+        backoff_secs = backoff_init_secs;
+        loop {
+            let kind = if is_primary { PathKind::V4 } else { PathKind::V6 };
+            let desc = format!(
+                "{}({})",
+                cur_sess.addr,
+                if is_primary { "primary-v4" } else { "fallback-v6" }
+            );
+            let active_path = Arc::new(ActivePath::new(
+                kind,
+                cur_sess.conn.clone(),
+                desc.clone(),
+                cur_sess.init_rtt_ms,
+                1.0,
+            ));
+            let stable_id = active_path.stable_id;
+            state.set_active_exclusive(active_path).await;
+            nft.sync_with_state(&state).await;
+
+            let hb_task = tokio::spawn(monitor_heartbeat(
+                cur_sess.conn.clone(),
+                cur_sess.hb,
+                desc.clone(),
+                None,
+            ));
+
+            if is_primary {
+                let connected_at = Instant::now();
+                let _ = hb_task.await;
+                let lived_secs = connected_at.elapsed().as_secs();
+                if lived_secs >= IPV4_STABLE_RESET_SECS {
+                    if v4_probe_secs != primary_probe_secs {
+                        eprintln!(
+                            "INFO primary IPv4 ran stably for {}s; resetting probe interval to {}s",
+                            lived_secs, primary_probe_secs
+                        );
+                    }
+                    v4_probe_secs = primary_probe_secs;
+                } else if lived_secs < IPV4_SHORT_LIVED_SECS {
+                    v4_probe_secs = v4_probe_secs.saturating_mul(2).min(v4_probe_max_secs);
+                    eprintln!(
+                        "WARN primary IPv4 short-lived ({}s < {}s); next IPv4 probe backoff to {}s",
+                        lived_secs, IPV4_SHORT_LIVED_SECS, v4_probe_secs
+                    );
+                }
+
+                state.clear_path_if_same(PathKind::V4, stable_id).await;
+                eprintln!("WARN primary IPv4 lost; failing over quickly to IPv6");
+                match dial_and_auth(
+                    &ep_v6,
+                    IpAddr::V6(fallback),
+                    port_range,
+                    &sni,
+                    psk,
+                    Duration::from_secs(5),
+                )
+                .await
+                {
+                    Ok(s6) => {
+                        cur_sess = s6;
+                        is_primary = false;
+                        continue;
+                    }
+                    Err(e) => {
+                        eprintln!(
+                            "WARN immediate IPv6 failover failed ({:#}); falling back to awg0",
+                            e
+                        );
+                        state.clear_all().await;
+                        nft.sync_with_state(&state).await;
+                        eprintln!(
+                            "WARN both QUIC paths unavailable; traffic on awg0; next probe in {}s",
+                            backoff_secs
+                        );
+                        tokio::time::sleep(Duration::from_secs(backoff_secs)).await;
+                        backoff_secs = (backoff_secs.saturating_mul(2)).min(backoff_max_secs);
+                        break;
+                    }
+                }
+            } else {
+                let mut next_probe =
+                    Box::pin(tokio::time::sleep(Duration::from_secs(v4_probe_secs)));
+                let mut probe_task: Option<tokio::task::JoinHandle<ProbeOutcome>> = None;
+                let mut hb_fut = hb_task;
+                let mut upgraded: Option<ConnectedSession> = None;
+
+                loop {
+                    tokio::select! {
+                        _ = &mut hb_fut => {
+                            if let Some(h) = probe_task.take() {
+                                h.abort();
+                            }
+                            state.clear_path_if_same(PathKind::V6, stable_id).await;
+                            eprintln!("WARN fallback IPv6 lost; retrying quick reconnect");
+                            break;
+                        }
+                        _ = &mut next_probe, if probe_task.is_none() => {
+                            eprintln!(
+                                "INFO probing primary IPv4 {} for make-before-break failback (interval={}s)",
+                                primary, v4_probe_secs
+                            );
+                            probe_task = Some(tokio::spawn(probe_and_probate_primary(
+                                ep_v4.clone(),
+                                primary,
+                                port_range,
+                                sni.clone(),
+                                psk,
+                            )));
+                        }
+                        res = async { probe_task.as_mut().unwrap().await }, if probe_task.is_some() => {
+                            probe_task = None;
+                            match res {
+                                Ok(ProbeOutcome::Passed(s4)) => {
+                                    eprintln!("INFO primary IPv4 passed probation; switching new flows (existing IPv6 flows drain naturally)");
+                                    hb_fut.abort();
+                                    upgraded = Some(s4);
+                                    break;
+                                }
+                                Ok(ProbeOutcome::DialFailed(e)) => {
+                                    eprintln!(
+                                        "INFO primary IPv4 still unavailable ({:#}); staying on IPv6 (next probe in {}s)",
+                                        e, v4_probe_secs
+                                    );
+                                    next_probe
+                                        .as_mut()
+                                        .reset(tokio::time::Instant::now() + Duration::from_secs(v4_probe_secs));
+                                }
+                                Ok(ProbeOutcome::ProbationFailed(e)) => {
+                                    v4_probe_secs = v4_probe_secs.saturating_mul(2).min(v4_probe_max_secs);
+                                    eprintln!(
+                                        "WARN primary IPv4 failed probation ({:#}); staying on IPv6 (next probe backoff to {}s)",
+                                        e, v4_probe_secs
+                                    );
+                                    next_probe
+                                        .as_mut()
+                                        .reset(tokio::time::Instant::now() + Duration::from_secs(v4_probe_secs));
+                                }
+                                Err(e) => {
+                                    eprintln!("WARN primary IPv4 probe task error: {}; staying on IPv6", e);
+                                    next_probe
+                                        .as_mut()
+                                        .reset(tokio::time::Instant::now() + Duration::from_secs(v4_probe_secs));
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if let Some(s4) = upgraded {
+                    cur_sess = s4;
+                    is_primary = true;
+                    continue;
+                } else {
+                    match dial_and_auth(
+                        &ep_v6,
+                        IpAddr::V6(fallback),
+                        port_range,
+                        &sni,
+                        psk,
+                        Duration::from_secs(4),
+                    )
+                    .await
+                    {
+                        Ok(s6) => {
+                            cur_sess = s6;
+                            is_primary = false;
+                            continue;
+                        }
+                        Err(_) => {
+                            match dial_and_auth(
+                                &ep_v4,
+                                IpAddr::V4(primary),
+                                port_range,
+                                &sni,
+                                psk,
+                                Duration::from_secs(3),
+                            )
+                            .await
+                            {
+                                Ok(s4) => {
+                                    cur_sess = s4;
+                                    is_primary = true;
+                                    continue;
+                                }
+                                Err(e) => {
+                                    eprintln!(
+                                        "WARN fast reconnect failed ({:#}); falling back to awg0",
+                                        e
+                                    );
+                                    state.clear_all().await;
+                                    nft.sync_with_state(&state).await;
+                                    eprintln!(
+                                        "WARN both QUIC paths unavailable; traffic on awg0; next probe in {}s",
+                                        backoff_secs
+                                    );
+                                    tokio::time::sleep(Duration::from_secs(backoff_secs)).await;
+                                    backoff_secs =
+                                        (backoff_secs.saturating_mul(2)).min(backoff_max_secs);
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+async fn accept_loop(listener: TcpListener, state: Arc<SharedState>, is_v6: bool) {
+    loop {
+        match listener.accept().await {
+            Ok((tcp, peer_addr)) => {
+                let st = state.clone();
+                tokio::spawn(async move {
+                    if let Err(e) = handle_tproxy_tcp(tcp, peer_addr, st, is_v6).await {
+                        eprintln!("WARN tproxy stream error ({}): {:#}", peer_addr, e);
+                    }
+                });
+            }
+            Err(e) => {
+                eprintln!("ERROR tproxy accept error (v6={}): {}", is_v6, e);
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        }
+    }
+}
+
+async fn open_stream_with_fallback(
+    primary: Arc<ActivePath>,
+    backup: Option<Arc<ActivePath>>,
+) -> Result<(Arc<ActivePath>, quinn::SendStream, quinn::RecvStream)> {
+    match tokio::time::timeout(Duration::from_secs(3), primary.conn.open_bi()).await {
+        Ok(Ok((s, r))) => Ok((primary, s, r)),
+        first_err => {
+            if let Some(alt) = backup {
+                let (s, r) = tokio::time::timeout(Duration::from_secs(3), alt.conn.open_bi())
+                    .await
+                    .context("open backup QUIC stream timeout")??;
+                Ok((alt, s, r))
+            } else {
+                match first_err {
+                    Ok(Err(e)) => Err(e).context("open QUIC stream failed"),
+                    Err(_) => bail!("open QUIC stream timeout"),
+                    Ok(Ok(_)) => unreachable!(),
+                }
+            }
+        }
+    }
+}
+
+async fn handle_tproxy_tcp(
+    tcp: TcpStream,
+    peer_addr: SocketAddr,
+    state: Arc<SharedState>,
+    is_v6: bool,
+) -> Result<()> {
+    tune_tcp(&tcp);
+    let orig_dst = tcp.local_addr().context("get TPROXY original dst")?;
+
+    let target = match (peer_addr, orig_dst, is_v6) {
+        (SocketAddr::V4(_), SocketAddr::V4(dst), false) => RelayTarget::V4 {
+            dst: *dst.ip(),
+            port: dst.port(),
+        },
+        (SocketAddr::V6(src), SocketAddr::V6(dst), true) => RelayTarget::V6 {
+            src: *src.ip(),
+            dst: *dst.ip(),
+            port: dst.port(),
+        },
+        _ => bail!(
+            "mismatched TPROXY address family src={} dst={}",
+            peer_addr,
+            orig_dst
+        ),
+    };
+
+    // Wait briefly if a failover swap is in progress
+    let (chosen, backup) = match state.select_paths().await {
+        Some(pair) => pair,
+        None => {
+            let notified = state.ready_notify.notified();
+            match tokio::time::timeout(Duration::from_secs(2), notified).await {
+                Ok(()) => state
+                    .select_paths()
+                    .await
+                    .ok_or_else(|| anyhow!("no active QUIC tunnel"))?,
+                Err(_) => bail!("no active QUIC tunnel available"),
+            }
+        }
+    };
+
+    let (active_path, mut q_send, q_recv) = open_stream_with_fallback(chosen, backup).await?;
+    let _open_guard = OpenStreamGuard::new(active_path.open_streams.clone());
+
+    let stream_tracker = match state.mode {
+        TunnelMode::DualActive => Some(active_path.register_stream_tracker()),
+        TunnelMode::Failover => None,
+    };
+    if state.stripe && state.mode == TunnelMode::DualActive {
+        let (uid, sec_rx) = state.stripe_hub.register();
+        if let Err(e) = write_mp_relay_header(&mut q_send, uid, target).await {
+            state.stripe_hub.unregister(uid);
+            return Err(e);
+        }
+        relay_bidi_mp_client(
+            tcp,
+            q_send,
+            q_recv,
+            stream_tracker,
+            Some(state.uplink.clone()),
+            state.stripe_hub.clone(),
+            uid,
+            sec_rx,
+        )
+        .await;
+    } else {
+        // 0-RTT stream header pipelining: write target header and immediately start
+        // forwarding client payload (e.g. TLS ClientHello) without waiting for an extra RTT.
+        write_relay_header(&mut q_send, target).await?;
+        relay_bidi_tracked(
+            tcp,
+            q_send,
+            q_recv,
+            stream_tracker,
+            Some(state.uplink.clone()),
+        )
+        .await;
+    }
+    Ok(())
+}
+
+pub fn check_path_exists(p: &Path) -> Result<()> {
+    if !p.exists() {
+        bail!("file does not exist: {}", p.display());
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mk_snap(
+        rtt: f64,
+        rx: f64,
+        est: f64,
+        health: f64,
+        ramp: f64,
+        open: usize,
+        busy: usize,
+        recent: usize,
+        last_measured: Option<Instant>,
+    ) -> PathSnapshot {
+        PathSnapshot {
+            rtt_ms: rtt,
+            jitter_ms: 0.0,
+            rx_mbps: rx,
+            tx_mbps: 0.0,
+            est_bw_mbps: est,
+            health,
+            ramp_progress: ramp,
+            open_streams: open,
+            busy_streams: busy,
+            recent_opens: recent,
+            last_measured_at: last_measured,
+            last_explore_at: None,
+        }
+    }
+
+    #[test]
+    fn symmetric_cold_boot_probes_both_paths_immediately() {
+        let now = Instant::now();
+        // Both paths boot identically (est=30M, ramp=0.25)
+        let v4_idle = mk_snap(235.0, 0.0, 30.0, 1.0, 0.25, 0, 0, 0, None);
+        let v6_idle = mk_snap(325.0, 0.0, 30.0, 1.0, 0.25, 0, 0, 0, None);
+        let first = decide_dual_path(&v4_idle, &v6_idle, now);
+        assert_eq!(first.chosen, PathKind::V4);
+
+        // Second concurrent stream arrives immediately -> goes to v6 so both climb in parallel
+        let v4_one = mk_snap(235.0, 0.0, 30.0, 1.0, 0.25, 1, 0, 1, None);
+        let second = decide_dual_path(&v4_one, &v6_idle, now);
+        assert_eq!(second.chosen, PathKind::V6);
+    }
+
+    #[test]
+    fn faster_climbing_path_naturally_carries_more_load() {
+        let start = Instant::now();
+        let mut m4 = PathMetrics::new(235, RAMP_INITIAL_BOOT, start);
+        let mut m6 = PathMetrics::new(325, RAMP_INITIAL_BOOT, start);
+
+        // Simulate 15 seconds (30 ticks of 0.5s) where v4 climbs cleanly to 120M
+        // while v6 saturates around 35M with mild RTT inflation
+        for tick in 1..=30 {
+            let now = start + Duration::from_millis(tick * 500);
+            m4.update_telemetry(&TelemetrySample {
+                dt_secs: 0.5,
+                inst_rx_mbps: (20.0 + tick as f64 * 4.0).min(120.0),
+                inst_tx_mbps: 0.5,
+                conn_rtt_ms: Some(238.0),
+                loss_rate: 0.0,
+                black_holes: 0,
+                busy_streams: 2,
+                ramp_secs: 120,
+                now,
+            });
+            m6.update_telemetry(&TelemetrySample {
+                dt_secs: 0.5,
+                inst_rx_mbps: 35.0,
+                inst_tx_mbps: 0.5,
+                conn_rtt_ms: Some(390.0),
+                loss_rate: 0.025,
+                black_holes: 0,
+                busy_streams: 2,
+                ramp_secs: 120,
+                now,
+            });
+        }
+
+        assert!(
+            m4.ramp_progress > m6.ramp_progress + 0.15,
+            "v4 ramp ({:.2}) should outpace v6 ramp ({:.2})",
+            m4.ramp_progress,
+            m6.ramp_progress
+        );
+        assert!(
+            m4.est_bw_mbps > m6.est_bw_mbps * 2.5,
+            "v4 bw ({:.1}M) should far exceed v6 bw ({:.1}M)",
+            m4.est_bw_mbps,
+            m6.est_bw_mbps
+        );
+    }
+
+    #[test]
+    fn daytime_light_load_naturally_prefers_faster_v4_without_mode_switch() {
+        let now = Instant::now();
+        let v4 = mk_snap(235.0, 20.0, 160.0, 1.0, 1.0, 1, 1, 0, Some(now));
+        let v6 = mk_snap(325.0, 0.0, 70.0, 1.0, 1.0, 0, 0, 0, Some(now));
+        let dec = decide_dual_path(&v4, &v6, now);
+        assert_eq!(dec.chosen, PathKind::V4);
+        assert!(!dec.used_explore);
+    }
+
+    #[test]
+    fn daytime_heavy_load_spills_overflow_to_v6() {
+        let now = Instant::now();
+        let v4 = mk_snap(255.0, 150.0, 160.0, 0.92, 1.0, 4, 4, 0, Some(now));
+        let v6 = mk_snap(325.0, 0.0, 70.0, 1.0, 1.0, 0, 0, 0, Some(now));
+        let dec = decide_dual_path(&v4, &v6, now);
+        assert_eq!(dec.chosen, PathKind::V6);
+    }
+
+    #[test]
+    fn evening_peak_balances_streams_by_headroom() {
+        let now = Instant::now();
+        let v4 = mk_snap(328.0, 34.0, 78.0, 0.95, 1.0, 1, 1, 0, Some(now));
+        let v6 = mk_snap(376.0, 0.0, 68.0, 0.95, 1.0, 0, 0, 0, Some(now));
+        let dec = decide_dual_path(&v4, &v6, now);
+        assert_eq!(dec.chosen, PathKind::V6);
+    }
+
+    #[test]
+    fn symmetric_reversal_prefers_v6_when_v4_degrades() {
+        let now = Instant::now();
+        // If ISP throttles v4 while v6 stays clean, symmetric algorithm naturally favors v6
+        let v4 = mk_snap(430.0, 10.0, 18.0, 0.65, 1.0, 1, 1, 0, Some(now));
+        let v6 = mk_snap(315.0, 15.0, 95.0, 1.0, 1.0, 1, 1, 0, Some(now));
+        let dec = decide_dual_path(&v4, &v6, now);
+        assert_eq!(dec.chosen, PathKind::V6);
+    }
+
+    #[test]
+    fn recovered_path_gets_one_probe_then_respects_qos_cap() {
+        let now = Instant::now();
+        // Freshly recovered v4 (ramp=0.12 => max 1 active stream), empty while v6 is loaded
+        let v4_empty = mk_snap(260.0, 0.0, 30.0, 1.0, 0.12, 0, 0, 0, None);
+        let v6_busy = mk_snap(340.0, 55.0, 70.0, 1.0, 1.0, 3, 3, 0, Some(now));
+        let first = decide_dual_path(&v4_empty, &v6_busy, now);
+        assert_eq!(first.chosen, PathKind::V4);
+        assert!(first.used_explore);
+
+        // Once v4 has 1 active stream, QoS ramp cap holds subsequent streams on v6
+        let v4_at_cap = mk_snap(260.0, 15.0, 30.0, 1.0, 0.12, 1, 1, 0, Some(now));
+        let second = decide_dual_path(&v4_at_cap, &v6_busy, now);
+        assert_eq!(second.chosen, PathKind::V6);
+    }
+
+    #[test]
+    fn ucb_rediscovers_stale_quiet_path_under_peer_load() {
+        let now = Instant::now();
+        let stale = now.checked_sub(Duration::from_secs(60));
+        // v4 was previously throttled to 12M and sat idle for 60s while v6 carries heavy load
+        let v4 = mk_snap(245.0, 0.0, 12.0, 0.98, 1.0, 0, 0, 0, stale);
+        let v6 = mk_snap(355.0, 58.0, 70.0, 1.0, 1.0, 2, 2, 0, Some(now));
+        let dec = decide_dual_path(&v4, &v6, now);
+        assert_eq!(dec.chosen, PathKind::V4);
+        assert!(dec.used_explore);
+    }
+
+    #[test]
+    fn stressed_path_backs_off_ramp() {
+        let start = Instant::now();
+        let mut m = PathMetrics::new(250, 0.60, start);
+        let now = start + Duration::from_secs(1);
+        m.update_telemetry(&TelemetrySample {
+            dt_secs: 1.0,
+            inst_rx_mbps: 12.0,
+            inst_tx_mbps: 0.2,
+            conn_rtt_ms: Some(420.0),
+            loss_rate: 0.08,
+            black_holes: 0,
+            busy_streams: 2,
+            ramp_secs: 120,
+            now,
+        });
+        assert!(m.ramp_progress < 0.50, "ramp should back off on 8% loss");
+        assert!(m.health < 0.85, "health should degrade on loss + RTT bloat");
+    }
+
+    #[test]
+    fn low_rtt_5g_normal_queueing_keeps_climbing_and_drain_tail_preserves_est() {
+        let start = Instant::now();
+        let mut m = PathMetrics::new(145, RAMP_INITIAL_BOOT, start);
+
+        // Simulate 12s of clean 110 Mbps load on a 145ms US link with +70ms normal 5G bufferbloat (215ms)
+        for tick in 1..=24 {
+            let now = start + Duration::from_millis(tick * 500);
+            m.update_telemetry(&TelemetrySample {
+                dt_secs: 0.5,
+                inst_rx_mbps: 110.0,
+                inst_tx_mbps: 0.5,
+                conn_rtt_ms: Some(215.0),
+                loss_rate: 0.0,
+                black_holes: 0,
+                busy_streams: 3,
+                ramp_secs: 120,
+                now,
+            });
+        }
+        assert!(
+            m.ramp_progress > 0.55,
+            "5G normal +70ms queueing at 110M should keep climbing fast (got {:.2})",
+            m.ramp_progress
+        );
+        assert!(
+            m.est_bw_mbps >= 100.0,
+            "est_bw should stay >=100M under 110M delivery (got {:.1}M)",
+            m.est_bw_mbps
+        );
+
+        // Simulate 6s post-download idle drain tail while RTT decays back toward 145ms
+        let peak_est = m.est_bw_mbps;
+        for tick in 25..=36 {
+            let now = start + Duration::from_millis(tick * 500);
+            m.update_telemetry(&TelemetrySample {
+                dt_secs: 0.5,
+                inst_rx_mbps: 0.0,
+                inst_tx_mbps: 0.0,
+                conn_rtt_ms: Some(180.0),
+                loss_rate: 0.0,
+                black_holes: 0,
+                busy_streams: 0,
+                ramp_secs: 120,
+                now,
+            });
+        }
+        assert!(
+            (m.est_bw_mbps - peak_est).abs() < 1.0,
+            "post-download drain tail must not erase est_bw ({:.1}M -> {:.1}M)",
+            peak_est,
+            m.est_bw_mbps
+        );
+    }
+
+    #[test]
+    fn jittery_degraded_path_yields_web_streams_to_clean_path() {
+        let now = Instant::now();
+        // Clean path with modest estimate vs jittery/degraded peer with slightly higher stale estimate
+        let mut clean = mk_snap(335.0, 0.0, 45.0, 0.96, 1.0, 0, 0, 0, Some(now));
+        clean.jitter_ms = 8.0;
+        let mut jittery = mk_snap(410.0, 0.0, 75.0, 0.72, 1.0, 0, 0, 0, Some(now));
+        jittery.jitter_ms = 65.0;
+        let dec = decide_dual_path(&clean, &jittery, now);
+        assert_eq!(dec.chosen, PathKind::V4);
+    }
+
+    #[test]
+    fn stale_high_bw_relaxes_toward_neutral_anchor_after_long_idle() {
+        let start = Instant::now();
+        let mut m = PathMetrics::new_with_bw(325, 1.0, 170.0, start);
+        m.last_measured_at = Some(start);
+        // After 5 minutes idle, stale 170M peak relaxes downward toward 60M anchor
+        for step in 1..=240 {
+            let now = start + Duration::from_secs(180 + step);
+            m.update_telemetry(&TelemetrySample {
+                dt_secs: 1.0,
+                inst_rx_mbps: 0.0,
+                inst_tx_mbps: 0.0,
+                conn_rtt_ms: Some(325.0),
+                loss_rate: 0.0,
+                black_holes: 0,
+                busy_streams: 0,
+                ramp_secs: 120,
+                now,
+            });
+        }
+        assert!(
+            m.est_bw_mbps < 120.0 && m.est_bw_mbps >= IDLE_HIGH_BW_ANCHOR_MBPS,
+            "stale high est_bw should relax gently toward 60M anchor (got {:.1}M)",
+            m.est_bw_mbps
+        );
+    }
+}
