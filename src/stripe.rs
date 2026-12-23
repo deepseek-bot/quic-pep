@@ -65,11 +65,15 @@ fn max_sibling_rtt_diff_ms() -> f64 {
     })
 }
 
-fn close_sibling_rtt_diff_ms(open_ms: f64) -> f64 {
+fn close_sibling_rtt_diff_ms(open_ms: f64, fastest_rtt_ms: f64) -> f64 {
     if open_ms <= 0.0 {
         0.0
     } else {
-        (open_ms * 2.0).max(open_ms + 55.0)
+        // Scale close hysteresis proportionally with live RTT so normal cellular
+        // queueing (e.g. 900-1150ms across clean lanes) never evicts 0%-loss siblings.
+        (open_ms * 2.0)
+            .max(open_ms + 55.0)
+            .max(fastest_rtt_ms * 0.40)
     }
 }
 
@@ -976,10 +980,15 @@ pub async fn relay_bidi_mp_server(
                                 let open_diff = max_sibling_rtt_diff_ms();
                                 let mut cand_snaps: Vec<(GroupPeer, ServerPathSnapshot)> =
                                     Vec::with_capacity(siblings.len());
-                                let mut fastest_rtt = ps.rtt_ms;
+                                let mut fastest_rtt = f64::INFINITY;
+                                if ps.loss_rate <= MAX_KEEP_LOSS_RATE {
+                                    fastest_rtt = fastest_rtt.min(ps.rtt_ms);
+                                }
                                 for s in &secs {
-                                    fastest_rtt = fastest_rtt
-                                        .min(s.peer.stats.snapshot(&s.peer.conn).rtt_ms);
+                                    let ss = s.peer.stats.snapshot(&s.peer.conn);
+                                    if ss.loss_rate <= MAX_KEEP_LOSS_RATE {
+                                        fastest_rtt = fastest_rtt.min(ss.rtt_ms);
+                                    }
                                 }
                                 for sib in siblings {
                                     if secs.iter().any(|s| s.peer.stable_id == sib.stable_id) {
@@ -991,10 +1000,14 @@ pub async fn relay_bidi_mp_server(
                                         cand_snaps.push((sib, ss));
                                     }
                                 }
+                                if !fastest_rtt.is_finite() {
+                                    fastest_rtt = ps.rtt_ms;
+                                }
+                                let eff_open_diff = open_diff.max(fastest_rtt * 0.20);
                                 for (sib, ss) in cand_snaps {
                                     // One-sided RTT admission: never reject a sibling that is
                                     // faster than a currently bloated primary lane.
-                                    if ss.rtt_ms <= fastest_rtt + open_diff {
+                                    if ss.rtt_ms <= fastest_rtt + eff_open_diff {
                                         if let Ok(mut uni) = sib.conn.open_uni().await {
                                             let mut hdr = [0u8; 9];
                                             hdr[0] = UNI_STRIPE_MAGIC;
@@ -1054,17 +1067,30 @@ pub async fn relay_bidi_mp_server(
                         let ps = p_stats.snapshot(&primary_conn);
                         let mut sec_snaps: Vec<ServerPathSnapshot> =
                             Vec::with_capacity(secs.len());
-                        let mut fastest_rtt = ps.rtt_ms;
+                        // Only healthy (low-loss) lanes anchor `fastest_rtt`, so a dying
+                        // high-loss lane about to be evicted cannot pull down the baseline
+                        // and trigger false `high_rtt` evictions of clean 0%-loss siblings.
+                        let mut fastest_rtt = if ps.loss_rate <= MAX_KEEP_LOSS_RATE {
+                            ps.rtt_ms
+                        } else {
+                            f64::INFINITY
+                        };
                         for s in &secs {
                             let ss = s.peer.stats.snapshot(&s.peer.conn);
-                            fastest_rtt = fastest_rtt.min(ss.rtt_ms);
+                            if ss.loss_rate <= MAX_KEEP_LOSS_RATE {
+                                fastest_rtt = fastest_rtt.min(ss.rtt_ms);
+                            }
                             sec_snaps.push(ss);
+                        }
+                        if !fastest_rtt.is_finite() {
+                            fastest_rtt = ps.rtt_ms;
                         }
 
                         // Evict closed, multi-bulk-yielding, lossy, or lagging secondary lanes.
                         // One-sided RTT eviction: a faster secondary relieving a congested primary
                         // is NEVER evicted.
-                        let close_diff = close_sibling_rtt_diff_ms(max_sibling_rtt_diff_ms());
+                        let close_diff =
+                            close_sibling_rtt_diff_ms(max_sibling_rtt_diff_ms(), fastest_rtt);
                         let mut i = 0;
                         while i < secs.len() {
                             let ss = sec_snaps[i];
@@ -1327,6 +1353,20 @@ mod tests {
             cnt[3] > cnt[4] * 2,
             "0.5% loss lane must far outrank 6% loss lane: {:?}",
             cnt
+        );
+    }
+
+    #[test]
+    fn close_rtt_diff_scales_proportionally_under_cellular_queueing() {
+        // At 330ms base RTT -> ~132ms close lag; under 900ms cellular queueing -> 360ms,
+        // preventing false eviction of clean 0%-loss siblings at 1150ms.
+        let base_close = close_sibling_rtt_diff_ms(65.0, 330.0);
+        let queued_close = close_sibling_rtt_diff_ms(65.0, 900.0);
+        assert!(base_close >= 130.0 && base_close <= 140.0);
+        assert!(
+            queued_close >= 350.0,
+            "queued close diff should tolerate proportional cellular jitter (got {:.1}ms)",
+            queued_close
         );
     }
 

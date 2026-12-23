@@ -73,12 +73,12 @@ pub fn build_transport_config() -> Arc<TransportConfig> {
     build_transport_config_inner(1372, 1024 * 1024, 32 * 1024 * 1024, 32 * 1024 * 1024)
 }
 
-/// Client-side transport config: 256 KiB initial_window + 4 MiB send_window keeps router
-/// RAM and WAN uplink queues shallow (paired with dynamic delay-based `UplinkLimiter`),
-/// while 24 MiB / 8 MiB receive windows per lane sustain 500+ Mbps per lane and stay
-/// well within 512 MB router RAM even with 4-6 concurrent pooled QUIC tunnels.
+/// Client-side transport config: 256 KiB initial_window + 2 MiB send_window per lane keeps
+/// router RAM and WAN uplink queues shallow even across 4-6 pooled QUIC tunnels (paired with
+/// dynamic delay-based `UplinkLimiter`), while 24 MiB / 8 MiB receive windows per lane sustain
+/// 500+ Mbps per lane.
 pub fn build_client_transport_config() -> Arc<TransportConfig> {
-    build_transport_config_inner(1372, 256 * 1024, 4 * 1024 * 1024, 24 * 1024 * 1024)
+    build_transport_config_inner(1372, 256 * 1024, 2 * 1024 * 1024, 24 * 1024 * 1024)
 }
 
 /// Asymmetric IPv4 (IPv6-Up + 16B PEPA header, IPv4-Down) client transport config:
@@ -86,7 +86,7 @@ pub fn build_client_transport_config() -> Arc<TransportConfig> {
 /// upper_bound=1372 (hits exact 1400B 5G IPv4 PMTU on downstream with zero overhead;
 /// IPv6 upstream = 1372 + 16 + 48 = 1436 <= 1440 5G IPv6 MTU).
 pub fn build_asym_transport_config() -> Arc<TransportConfig> {
-    build_transport_config_inner(1372, 256 * 1024, 4 * 1024 * 1024, 24 * 1024 * 1024)
+    build_transport_config_inner(1372, 256 * 1024, 2 * 1024 * 1024, 24 * 1024 * 1024)
 }
 
 fn build_transport_config_inner(

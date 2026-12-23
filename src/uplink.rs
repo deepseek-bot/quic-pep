@@ -23,10 +23,11 @@ const MODERATE_SHARED_DELTA_MS: f64 = 160.0;
 const MODERATE_DUAL_MAX_DELTA_MS: f64 = 360.0;
 const SEVERE_SHARED_DELTA_MS: f64 = 420.0;
 const SEVERE_DUAL_MAX_DELTA_MS: f64 = 600.0;
+const CATASTROPHIC_SHARED_DELTA_MS: f64 = 800.0;
 const DRAINING_DROP_MS: f64 = 15.0;
 
 const EXPAND_UTIL_RATIO: f64 = 0.55;
-const MIN_BURST_BYTES: f64 = 128.0 * 1024.0;
+const MIN_BURST_BYTES: f64 = 64.0 * 1024.0;
 const MAX_BURST_BYTES: f64 = 1024.0 * 1024.0;
 const BURST_WINDOW_SECS: f64 = 0.08;
 
@@ -172,6 +173,7 @@ impl UplinkLimiter {
             g.idle_secs = 0.0;
             g.active_secs += dt_secs;
 
+            let is_catastrophic = shared_delta_ms >= CATASTROPHIC_SHARED_DELTA_MS;
             let is_severe =
                 shared_delta_ms >= SEVERE_SHARED_DELTA_MS || max_delta_ms >= sev_max_thresh;
             let is_moderate =
@@ -192,7 +194,14 @@ impl UplinkLimiter {
             let expand_cd = (1.5 * rtt).clamp(0.35, 0.75);
             let min_expand_active = (2.0 * rtt).clamp(0.55, 1.0);
 
-            if is_severe && g.brake_cooldown_secs <= 0.0 {
+            if is_catastrophic && g.brake_cooldown_secs <= 0.0 {
+                let fast_cd = brake_cd.min(1.0);
+                g.brake_cooldown_secs = fast_cd;
+                g.expand_cooldown_secs = brake_cd;
+                g.last_eval_shared_delta_ms = shared_delta_ms;
+                g.last_eval_max_delta_ms = max_delta_ms;
+                (cur * 0.55).max(UPLINK_MIN_BPS as f64)
+            } else if is_severe && g.brake_cooldown_secs <= 0.0 {
                 g.brake_cooldown_secs = brake_cd;
                 g.expand_cooldown_secs = brake_cd;
                 g.last_eval_shared_delta_ms = shared_delta_ms;
@@ -400,6 +409,20 @@ mod tests {
             "single-leg +650ms bloat in dual mode must brake immediately: peak={:.1} after={:.1}",
             peak,
             after
+        );
+    }
+
+    #[test]
+    fn catastrophic_cellular_bloat_brakes_fast_below_8m() {
+        let lim = UplinkLimiter::new();
+        // Simulate weak cellular uplink (<8M) where shared RTT bloats +1200ms over 2.5s
+        for _ in 0..10 {
+            lim.apply_control(0.25, 1.0, 12_000_000.0, 1200.0, 1400.0, true);
+        }
+        assert!(
+            lim.current_rate_mbps() <= 6.5,
+            "catastrophic >800ms shared bloat must brake below 6.5M within 2.5s, got {:.1}M",
+            lim.current_rate_mbps()
         );
     }
 }
