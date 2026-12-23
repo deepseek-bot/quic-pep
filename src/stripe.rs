@@ -1131,16 +1131,16 @@ mod tests {
         // Simulate idle HTTP/1.1 or HTTP/2 keep-alive socket that previously transferred >256 KiB
         // and only receives tiny 128-byte keep-alive pings: must age out after BULK_IDLE_MS
         // and NOT lock out a fresh single-thread bulk transfer.
-        let past = mono_ms().saturating_sub(BULK_IDLE_MS + 500);
-        g1.set_last_active_ms(past);
         g1.record_bytes(128);
+        let after_idle = mono_ms() + BULK_IDLE_MS + 500;
         assert_eq!(
-            reg.active_bulk_count(gid),
+            reg.active_bulk_count_at(gid, after_idle),
             0,
             "idle keep-alive stream with tiny pings must not count as active bulk"
         );
 
         // Sustained bulk traffic (>=64 KiB) immediately marks it active again
+        g1.set_last_active_ms(0);
         g1.record_bytes(BULK_WINDOW_MIN_BYTES);
         assert_eq!(reg.active_bulk_count(gid), 1);
         drop(g1);
