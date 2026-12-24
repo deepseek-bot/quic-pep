@@ -48,11 +48,36 @@ pub fn bind_udp_socket(addr: SocketAddr, only_v6: Option<bool>) -> Result<UdpSoc
         sock.set_only_v6(v6only).context("failed to set IPV6_V6ONLY")?;
     }
     let _ = sock.set_reuse_address(true);
-    let _ = sock.set_recv_buffer_size(UDP_BUF_SIZE);
-    let _ = sock.set_send_buffer_size(UDP_BUF_SIZE);
+    if let Err(e) = sock.set_recv_buffer_size(UDP_BUF_SIZE) {
+        eprintln!(
+            "WARN UDP {} set_recv_buffer_size({}K) failed: {}",
+            addr,
+            UDP_BUF_SIZE / 1024,
+            e
+        );
+    }
+    if let Err(e) = sock.set_send_buffer_size(UDP_BUF_SIZE) {
+        eprintln!(
+            "WARN UDP {} set_send_buffer_size({}K) failed: {}",
+            addr,
+            UDP_BUF_SIZE / 1024,
+            e
+        );
+    }
     sock.set_nonblocking(true)?;
     sock.bind(&SockAddr::from(addr))
         .with_context(|| format!("failed to bind UDP {}", addr))?;
+    let actual_rx = sock.recv_buffer_size().unwrap_or(0);
+    let actual_tx = sock.send_buffer_size().unwrap_or(0);
+    if actual_rx < UDP_BUF_SIZE || actual_tx < UDP_BUF_SIZE {
+        eprintln!(
+            "WARN UDP {} buffer capped by OS (rx={}K tx={}K requested={}K)",
+            addr,
+            actual_rx / 1024,
+            actual_tx / 1024,
+            UDP_BUF_SIZE / 1024
+        );
+    }
     Ok(sock.into())
 }
 

@@ -586,6 +586,20 @@ struct ServerPathInner {
     drain_deadline: Instant,
 }
 
+fn decay_idle_loss(loss: f64, dt_secs: f64) -> f64 {
+    if dt_secs < 2.0 || loss <= 0.0 {
+        return loss.max(0.0);
+    }
+    // Exponential time-proportional decay (0.80x per 2s idle, ~6.2s half-life)
+    // so a lane that sat idle for minutes does not stay frozen above MAX_OPEN_LOSS_RATE.
+    let decayed = loss * 0.80_f64.powf((dt_secs / 2.0).min(120.0));
+    if decayed < 0.0005 {
+        0.0
+    } else {
+        decayed
+    }
+}
+
 pub struct ServerPathStats {
     inner: StdMutex<ServerPathInner>,
     queued_bytes: AtomicUsize,
@@ -669,7 +683,7 @@ impl ServerPathStats {
                 l
             } else {
                 if dt >= 2.0 {
-                    g.ewma_loss *= 0.80;
+                    g.ewma_loss = decay_idle_loss(g.ewma_loss, dt);
                 }
                 g.ewma_loss
             };
@@ -1420,5 +1434,23 @@ mod tests {
         assert_eq!(reg.active_bulk_count(gid), 1);
         drop(g1);
         assert_eq!(reg.active_bulk_count(gid), 0);
+    }
+
+    #[test]
+    fn idle_loss_decays_proportionally_to_elapsed_time() {
+        // Active 2s retry step keeps gentle 0.80x decay
+        let after_2s = decay_idle_loss(0.10, 2.0);
+        assert!((after_2s - 0.08).abs() < 1e-6);
+
+        // 20s idle must decay well below MAX_OPEN_LOSS_RATE (5%) on first snapshot
+        let after_20s = decay_idle_loss(0.12, 20.0);
+        assert!(
+            after_20s < MAX_OPEN_LOSS_RATE,
+            "20s idle loss should clear admission gate (got {:.4})",
+            after_20s
+        );
+
+        // Long idle (e.g. 10 minutes) resets cleanly to 0.0
+        assert_eq!(decay_idle_loss(0.12, 600.0), 0.0);
     }
 }
