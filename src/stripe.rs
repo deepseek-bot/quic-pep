@@ -28,7 +28,7 @@ const MAX_REORDER_BYTES: usize = 32 * 1024 * 1024;
 const STRIPE_ACTIVATE_BYTES: usize = 256 * 1024;
 /// Maximum one-sided RTT lag above the fastest active lane to admit a sibling lane.
 /// Override via `QUIC_PEP_STRIPE_MAX_RTT_DIFF_MS` on the server without recompiling.
-const DEFAULT_MAX_SIBLING_RTT_DIFF_MS: f64 = 65.0;
+const DEFAULT_MAX_SIBLING_RTT_DIFF_MS: f64 = 100.0;
 const SEC_LOSS_GRACE_MS: u64 = 600;
 const SEC_RTT_GRACE_MS: u64 = 1000;
 /// Strict loss gate for single-flow striping: a 64 KiB chunk spans ~50 QUIC packets,
@@ -1017,7 +1017,7 @@ pub async fn relay_bidi_mp_server(
                                 if !fastest_rtt.is_finite() {
                                     fastest_rtt = ps.rtt_ms;
                                 }
-                                let eff_open_diff = open_diff.max(fastest_rtt * 0.20);
+                                let eff_open_diff = open_diff.max(fastest_rtt * 0.30);
                                 for (sib, ss) in cand_snaps {
                                     // One-sided RTT admission: never reject a sibling that is
                                     // faster than a currently bloated primary lane.
