@@ -251,20 +251,23 @@ impl PathMetrics {
 
         // Closed-loop QoS AIMD ramp:
         // Clean traffic delivery proves headroom and accelerates ramp up to 4x;
-        // loss, blackholes, heartbeat misses, or severe RTT bloat (>70% AND >120ms,
+        // loss, blackholes, repeated heartbeat misses (>=2), or severe RTT bloat (>70% AND >120ms,
         // avoiding false backoff from normal ~60-90ms 5G cellular full-load queueing)
-        // step ramp back multiplicatively.
+        // step ramp back multiplicatively. A single transient cellular heartbeat miss (hb_misses==1)
+        // pauses climbing (and already halves health / triggers a single record_hb_miss step if <1.0)
+        // without compounding 0.75^dt every 500ms to crush an established 100% lane.
         let heavy_rtt_bloat = queue_inflation > 0.70 && queue_delta_ms > 120.0;
-        let stressed = self.hb_misses > 0
+        let hard_stressed = self.hb_misses >= 2
             || s.black_holes > 0
             || s.loss_rate > 0.04
             || (heavy_rtt_bloat && inst_load_mbps > 5.0);
-        if stressed {
-            if self.ramp_progress < 1.0 || s.black_holes > 0 || self.hb_misses > 0 {
+        let stressed = hard_stressed || self.hb_misses > 0;
+        if hard_stressed {
+            if self.ramp_progress < 1.0 || s.black_holes > 0 || self.hb_misses >= 2 {
                 let factor = RAMP_BACKOFF_FACTOR.powf(dt.min(1.0));
                 self.ramp_progress = (self.ramp_progress * factor).max(RAMP_INITIAL_RECOVERY);
             }
-        } else if self.ramp_progress < 1.0 {
+        } else if !stressed && self.ramp_progress < 1.0 {
             let base_step = dt / (s.ramp_secs.max(10) as f64);
             let clean_traffic_boost =
                 if inst_load_mbps >= 2.0 && !heavy_rtt_bloat && queue_delta_ms < 100.0 && s.loss_rate < 0.01 {
@@ -2941,6 +2944,52 @@ mod tests {
             "6-stream burst should split across v4 ({}) and v6 ({})",
             v4_picks,
             v6_picks
+        );
+    }
+
+    #[test]
+    fn single_transient_hb_miss_does_not_crush_established_ramp() {
+        let start = Instant::now();
+        let mut m = PathMetrics::new_with_bw(328, 1.0, 80.0, start);
+        m.record_hb_miss(1);
+        // Simulate 4s (8 ticks of 0.5s) waiting for retry heartbeat to recover
+        for tick in 1..=8 {
+            let now = start + Duration::from_millis(tick * 500);
+            m.update_telemetry(&TelemetrySample {
+                dt_secs: 0.5,
+                inst_rx_mbps: 0.0,
+                inst_tx_mbps: 2.0,
+                conn_rtt_ms: Some(450.0),
+                loss_rate: 0.0,
+                black_holes: 0,
+                busy_streams: 0,
+                ramp_secs: 120,
+                now,
+            });
+        }
+        assert!(
+            (m.ramp_progress - 1.0).abs() < 1e-6,
+            "single transient hb miss must not collapse established ramp=100% (got {:.2})",
+            m.ramp_progress
+        );
+
+        // Two consecutive misses (sustained trouble) must still back off ramp
+        m.record_hb_miss(2);
+        m.update_telemetry(&TelemetrySample {
+            dt_secs: 1.0,
+            inst_rx_mbps: 0.0,
+            inst_tx_mbps: 0.0,
+            conn_rtt_ms: Some(900.0),
+            loss_rate: 0.0,
+            black_holes: 0,
+            busy_streams: 0,
+            ramp_secs: 120,
+            now: start + Duration::from_secs(5),
+        });
+        assert!(
+            m.ramp_progress < 0.85,
+            "repeated hb misses (>=2) must still back off ramp (got {:.2})",
+            m.ramp_progress
         );
     }
 }
