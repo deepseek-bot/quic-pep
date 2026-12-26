@@ -308,7 +308,34 @@
              && self.prev_in_flight_count < self.get_target_cwnd(self.pacing_gain)
          {
              should_advance_gain_cycling = false;
-@@ -383,9 +390,7 @@
+@@ -324,10 +331,11 @@
+         // time.
+         if self.is_at_full_bandwidth {
+             self.cwnd = target_window.min(self.cwnd + bytes_acked);
+-        } else if (self.cwnd_gain < target_window as f32) || (self.acked_bytes < self.init_cwnd) {
+-            // If the connection is not yet out of startup phase, do not decrease
+-            // the window.
+-            self.cwnd += bytes_acked;
++        } else if (self.cwnd < target_window) || (self.acked_bytes < self.init_cwnd) {
++            // Fix upstream quinn-proto typo (`self.cwnd_gain < target_window` was always true,
++            // causing Startup cwnd to grow unboundedly to hundreds of MiB, exceeding peer
++            // flow-control windows and permanently trapping BBR in app_limited Startup).
++            self.cwnd = target_window.min(self.cwnd + bytes_acked).max(self.cwnd);
+         }
+ 
+         // Enforce the limits on the congestion window.
+@@ -370,7 +378,9 @@
+ 
+     /// <https://datatracker.ietf.org/doc/html/draft-cardwell-iccrg-bbr-congestion-control#section-4.3.2.2>
+     fn check_if_full_bw_reached(&mut self, app_limited: bool) {
+-        if app_limited {
++        let queue_saturated =
++            !self.min_rtt.is_zero() && self.last_rtt > self.min_rtt + (self.min_rtt / 4);
++        if app_limited && !queue_saturated {
+             return;
+         }
+         let target = (self.bw_at_last_round as f64 * K_STARTUP_GROWTH_TARGET as f64) as u64;
+@@ -383,9 +393,7 @@
          }
  
          self.round_wo_bw_gain += 1;
@@ -319,7 +346,7 @@
              self.is_at_full_bandwidth = true;
          }
      }
-@@ -408,6 +413,7 @@
+@@ -408,6 +416,7 @@
          self.max_bandwidth
              .on_ack(now, sent, bytes, self.round_count, app_limited);
          self.acked_bytes += bytes;
@@ -327,7 +354,7 @@
          if self.is_min_rtt_expired(now, app_limited) || self.min_rtt > rtt.min() {
              self.min_rtt = rtt.min();
          }
-@@ -427,7 +433,13 @@
+@@ -427,7 +436,13 @@
              self.round_count,
              self.max_bandwidth.get_estimate(),
          );
@@ -342,7 +369,7 @@
          if let Some(largest_acked_packet) = largest_packet_num_acked {
              self.max_acked_packet_number = largest_acked_packet;
          }
-@@ -439,13 +451,46 @@
+@@ -439,13 +454,46 @@
              if is_round_start {
                  self.current_round_trip_end_packet_number = self.max_sent_packet_number;
                  self.round_count += 1;
@@ -392,7 +419,7 @@
          }
  
          if is_round_start && !self.is_at_full_bandwidth {
-@@ -638,8 +683,14 @@
+@@ -638,8 +686,14 @@
  const K_DEFAULT_HIGH_GAIN: f32 = 2.885;
  // The newly derived CWND gain for STARTUP, 2.
  const K_DERIVED_HIGH_CWNDGAIN: f32 = 2.0;
