@@ -124,7 +124,8 @@ struct PathMetrics {
     last_measured_at: Option<Instant>,
     last_explore_at: Option<Instant>,
     connected_at: Instant,
-    recent_opens: VecDeque<Instant>,
+    next_open_token: u64,
+    recent_opens: VecDeque<(Instant, u64)>,
 }
 
 fn loss_health_penalty(loss_rate: f64, black_holes: u64) -> f64 {
@@ -182,13 +183,14 @@ impl PathMetrics {
             last_measured_at: None,
             last_explore_at: None,
             connected_at: now,
+            next_open_token: 1,
             recent_opens: VecDeque::new(),
         }
     }
 
     fn prune_recent_opens(&mut self, now: Instant) -> usize {
-        while let Some(&front) = self.recent_opens.front() {
-            if now.duration_since(front) > RECENT_OPEN_WINDOW {
+        while let Some(&(opened_at, _)) = self.recent_opens.front() {
+            if now.duration_since(opened_at) > RECENT_OPEN_WINDOW {
                 self.recent_opens.pop_front();
             } else {
                 break;
@@ -197,9 +199,18 @@ impl PathMetrics {
         self.recent_opens.len()
     }
 
-    fn record_open(&mut self, now: Instant) {
+    fn record_open(&mut self, now: Instant) -> u64 {
         self.prune_recent_opens(now);
-        self.recent_opens.push_back(now);
+        let token = self.next_open_token;
+        self.next_open_token = self.next_open_token.wrapping_add(1).max(1);
+        self.recent_opens.push_back((now, token));
+        token
+    }
+
+    fn remove_recent_open(&mut self, token: u64) {
+        if let Some(pos) = self.recent_opens.iter().position(|&(_, t)| t == token) {
+            self.recent_opens.remove(pos);
+        }
     }
 
     fn record_hb_ok(&mut self, rtt_ms: u64, peer_stats: Option<PeerDownlinkStats>) {
@@ -281,17 +292,14 @@ impl PathMetrics {
 
         // Closed-loop QoS AIMD ramp:
         // Clean traffic delivery proves headroom and accelerates ramp up to 4x;
-        // loss, blackholes, repeated heartbeat misses (>=2), or severe RTT bloat (>70% AND >120ms,
-        // avoiding false backoff from normal ~60-90ms 5G cellular full-load queueing)
-        // step ramp back multiplicatively. A single transient cellular heartbeat miss (hb_misses==1)
-        // pauses climbing (and already halves health / triggers a single record_hb_miss step if <1.0)
-        // without compounding 0.75^dt every 500ms to crush an established 100% lane.
+        // genuine path trouble (loss > 4%, blackholes, or repeated heartbeat misses >= 2)
+        // steps ramp back multiplicatively. Clean zero-loss high-rate queueing (`heavy_rtt_bloat`)
+        // or a single transient heartbeat miss pauses climbing without crushing a healthy
+        // saturated lane down to ramp=12% (cap=1 stream).
         let heavy_rtt_bloat = queue_inflation > 0.70 && queue_delta_ms > 120.0;
-        let hard_stressed = self.hb_misses >= 2
-            || s.black_holes > 0
-            || eff_loss > 0.04
-            || (heavy_rtt_bloat && inst_load_mbps > 5.0);
-        let stressed = hard_stressed || self.hb_misses > 0;
+        let hard_stressed = self.hb_misses >= 2 || s.black_holes > 0 || eff_loss > 0.04;
+        let stressed =
+            hard_stressed || self.hb_misses > 0 || (heavy_rtt_bloat && inst_load_mbps > 5.0);
         if hard_stressed {
             if self.ramp_progress < 1.0 || s.black_holes > 0 || self.hb_misses >= 2 {
                 let factor = RAMP_BACKOFF_FACTOR.powf(dt.min(1.0));
@@ -704,6 +712,23 @@ impl Drop for OpenStreamGuard {
     }
 }
 
+struct RecentOpenGuard {
+    metrics: Arc<StdMutex<PathMetrics>>,
+    token: u64,
+}
+
+impl RecentOpenGuard {
+    fn new(metrics: Arc<StdMutex<PathMetrics>>, token: u64) -> Self {
+        Self { metrics, token }
+    }
+}
+
+impl Drop for RecentOpenGuard {
+    fn drop(&mut self) {
+        self.metrics.lock().unwrap().remove_recent_open(self.token);
+    }
+}
+
 struct LaneSlots {
     lanes: Vec<Option<Arc<ActivePath>>>,
 }
@@ -811,7 +836,7 @@ impl SharedState {
     }
 
     /// Select preferred lane and optional backup lane for a new TPROXY stream via live bandwidth probing.
-    async fn select_paths(&self) -> Option<(Arc<ActivePath>, Option<Arc<ActivePath>>)> {
+    async fn select_paths(&self) -> Option<(Arc<ActivePath>, Option<Arc<ActivePath>>, RecentOpenGuard)> {
         let guard = self.slots.read().await;
         let online: Vec<Arc<ActivePath>> = guard
             .lanes
@@ -825,22 +850,25 @@ impl SharedState {
         }
         let now = Instant::now();
         if online.len() == 1 {
-            online[0].metrics.lock().unwrap().record_open(now);
-            return Some((online[0].clone(), None));
+            let token = online[0].metrics.lock().unwrap().record_open(now);
+            let open_guard = RecentOpenGuard::new(online[0].metrics.clone(), token);
+            return Some((online[0].clone(), None, open_guard));
         }
 
         let snaps: Vec<PathSnapshot> = online.iter().map(|ap| ap.snapshot(now)).collect();
         let (chosen_i, backup_i, used_explore) = decide_best_lanes(&snaps, now)?;
         let chosen = online[chosen_i].clone();
         let backup = backup_i.map(|bi| online[bi].clone());
-        {
+        let token = {
             let mut m = chosen.metrics.lock().unwrap();
-            m.record_open(now);
+            let tok = m.record_open(now);
             if used_explore {
                 m.last_explore_at = Some(now);
             }
-        }
-        Some((chosen, backup))
+            tok
+        };
+        let open_guard = RecentOpenGuard::new(chosen.metrics.clone(), token);
+        Some((chosen, backup, open_guard))
     }
 }
 
@@ -2598,8 +2626,8 @@ async fn handle_tproxy_tcp(
     };
 
     // Wait briefly if a failover swap is in progress
-    let (chosen, backup) = match state.select_paths().await {
-        Some(pair) => pair,
+    let (chosen, backup, mut _recent_guard) = match state.select_paths().await {
+        Some(triple) => triple,
         None => {
             let notified = state.ready_notify.notified();
             match tokio::time::timeout(Duration::from_secs(2), notified).await {
@@ -2612,7 +2640,12 @@ async fn handle_tproxy_tcp(
         }
     };
 
+    let chosen_id = chosen.stable_id;
     let (active_path, mut q_send, q_recv) = open_stream_with_fallback(chosen, backup).await?;
+    if active_path.stable_id != chosen_id {
+        let tok = active_path.metrics.lock().unwrap().record_open(Instant::now());
+        _recent_guard = RecentOpenGuard::new(active_path.metrics.clone(), tok);
+    }
     let _open_guard = OpenStreamGuard::new(active_path.open_streams.clone());
 
     let stream_tracker = match state.mode {
@@ -3173,6 +3206,46 @@ mod tests {
             m.ramp_progress < 0.85,
             "repeated hb misses (>=2) must still back off ramp (got {:.2})",
             m.ramp_progress
+        );
+    }
+
+    #[test]
+    fn clean_saturated_queueing_pauses_ramp_without_crushing_and_closed_probes_clear_recent_opens() {
+        let start = Instant::now();
+        let mut m = PathMetrics::new(280, RAMP_INITIAL_BOOT, start);
+        // Clean 115 Mbps saturated download with heavy +240ms queueing (0% loss, 0 misses)
+        for tick in 1..=20 {
+            let now = start + Duration::from_millis(tick * 500);
+            m.update_telemetry(&TelemetrySample {
+                dt_secs: 0.5,
+                inst_rx_mbps: 115.0,
+                inst_tx_mbps: 0.4,
+                conn_rtt_ms: Some(520.0),
+                loss_rate: 0.0,
+                black_holes: 0,
+                busy_streams: 1,
+                ramp_secs: 120,
+                now,
+            });
+        }
+        assert!(
+            (m.ramp_progress - RAMP_INITIAL_BOOT).abs() < 1e-6,
+            "clean zero-loss queueing must pause ramp instead of crushing it to 12% (got {:.2})",
+            m.ramp_progress
+        );
+
+        // Sequential short probes open and close: closing clears their tokens immediately
+        let mut tokens = Vec::new();
+        for i in 0..6 {
+            let t = start + Duration::from_millis(10_000 + i * 100);
+            let tok = m.record_open(t);
+            tokens.push(tok);
+            m.remove_recent_open(tok);
+        }
+        assert_eq!(
+            m.prune_recent_opens(start + Duration::from_millis(10_700)),
+            0,
+            "already-closed short probes must not leave ghost recent_opens load"
         );
     }
 }

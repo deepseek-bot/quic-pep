@@ -614,9 +614,11 @@ fn decay_idle_loss(loss: f64, dt_secs: f64) -> f64 {
     if dt_secs < 2.0 || loss <= 0.0 {
         return loss.max(0.0);
     }
-    // Exponential time-proportional decay (0.80x per 2s idle, ~6.2s half-life)
-    // so a lane that sat idle for minutes does not stay frozen above MAX_OPEN_LOSS_RATE.
-    let decayed = loss * 0.80_f64.powf((dt_secs / 2.0).min(120.0));
+    // Slow exponential idle decay (~60s half-life) when no data packets are flowing:
+    // prevents a lossy lane that was just avoided for 10-15s from looking 0%-loss healthy
+    // without proving itself with real clean packets, while still allowing multi-minute
+    // recovery re-probing when the underlying route stabilizes.
+    let decayed = loss * 0.5_f64.powf((dt_secs / 60.0).min(12.0));
     if decayed < 0.0005 {
         0.0
     } else {
@@ -1533,20 +1535,28 @@ mod tests {
 
     #[test]
     fn idle_loss_decays_proportionally_to_elapsed_time() {
-        // Active 2s retry step keeps gentle 0.80x decay
-        let after_2s = decay_idle_loss(0.10, 2.0);
-        assert!((after_2s - 0.08).abs() < 1e-6);
-
-        // 20s idle must decay well below MAX_OPEN_LOSS_RATE (5%) on first snapshot
-        let after_20s = decay_idle_loss(0.12, 20.0);
+        // Short 15s idle must NOT erase a 12% loss record below MAX_OPEN_LOSS_RATE
+        let after_15s = decay_idle_loss(0.12, 15.0);
         assert!(
-            after_20s < MAX_OPEN_LOSS_RATE,
-            "20s idle loss should clear admission gate (got {:.4})",
-            after_20s
+            after_15s > 0.09,
+            "15s idle must retain elevated loss memory (got {:.4})",
+            after_15s
         );
 
-        // Long idle (e.g. 10 minutes) resets cleanly to 0.0
-        assert_eq!(decay_idle_loss(0.12, 600.0), 0.0);
+        // 60s idle halves the loss estimate
+        let after_60s = decay_idle_loss(0.12, 60.0);
+        assert!((after_60s - 0.06).abs() < 1e-6);
+
+        // 180s (3 min) idle clears admission gate (MAX_OPEN_LOSS_RATE = 2.5%) for re-probing
+        let after_180s = decay_idle_loss(0.12, 180.0);
+        assert!(
+            after_180s < MAX_OPEN_LOSS_RATE,
+            "180s idle loss should clear admission gate (got {:.4})",
+            after_180s
+        );
+
+        // Long idle (12+ minutes) resets cleanly to 0.0
+        assert_eq!(decay_idle_loss(0.12, 720.0), 0.0);
     }
 
     #[test]
