@@ -18,12 +18,12 @@
  
                      // Check whether the next datagram is blocked by pacing
                      let smoothed_rtt = self.path.rtt.get();
-+                    // Pacer refills at 1.25 * window / smoothed_rtt; when a rate-based
-+                    // controller (BBRv3) provides pacing_rate (bytes/s), convert to an
-+                    // equivalent pacer window so transmit pacing obeys pacing_rate directly.
++                    // Pacer refills at 1.25 * window / smoothed_rtt; keep ~13.6% user-space
++                    // timer-jitter slack (divide by 1.10 instead of 1.25) so Pacer never
++                    // under-delivers Cruise rate into a downward bandwidth spiral.
 +                    let pacer_window = match self.path.congestion.pacing_rate() {
 +                        Some(bps) if bps > 0 && !smoothed_rtt.is_zero() => {
-+                            let w = (bps as u128 * smoothed_rtt.as_nanos()) / 1_250_000_000;
++                            let w = (bps as u128 * smoothed_rtt.as_nanos()) / 1_100_000_000;
 +                            w.clamp(self.path.current_mtu() as u128 * 4, u32::MAX as u128) as u64
 +                        }
 +                        _ => self.path.congestion.window(),
@@ -55,7 +55,7 @@
      }
 --- a/src/congestion/bbr/bw_estimation.rs
 +++ b/src/congestion/bbr/bw_estimation.rs
-@@ -3,76 +3,130 @@
+@@ -3,76 +3,158 @@
  use super::min_max::MinMax;
  use crate::{Duration, Instant};
  
@@ -77,6 +77,7 @@
 +    window_last_sent: Option<Instant>,
 +    last_ack_time: Option<Instant>,
 +    last_min_rtt: Duration,
++    high_bloat_low_bw_strikes: u8,
      max_filter: MinMax,
 -    acked_at_last_window: u64,
 +}
@@ -92,6 +93,7 @@
 +            window_last_sent: None,
 +            last_ack_time: None,
 +            last_min_rtt: Duration::ZERO,
++            high_bloat_low_bw_strikes: 0,
 +            // 7-round window matches the 5-round ProbeBw cycle (+2 rounds slack) so
 +            // steady links keep their peak while throttled/step-down links adapt downward cleanly.
 +            max_filter: MinMax::with_window(7),
@@ -217,14 +219,40 @@
 +        }
 +
 +        if let Some(bandwidth) = Self::bw_from_delta(delivered, interval) {
-+            // In quinn-proto, flow-control saturation (stream_receive_window full while
-+            // stale cwnd > receive_window) sets app_limited=true. When standing queue
-+            // inflation > 25% (srtt > 1.25 * min_rtt) alongside >=32 KiB delivered, the
-+            // bottleneck is genuinely saturated (not app-limited), so feed samples into
-+            // MinMax to break the stale-cwnd bufferbloat deadlock.
++            let cur_max = self.max_filter.get();
++            // Ignore tiny heartbeat/handshake packets (<16 KiB) when seeding an empty filter
++            // so warmup pings never throttle Startup flight 1 down to 2 Mbps.
++            if cur_max == 0 && delivered < 16 * 1024 {
++                self.window_start_time = Some(now);
++                self.window_start_acked = self.total_acked;
++                self.window_first_sent = None;
++                self.window_last_sent = None;
++                return;
++            }
++            // Fast step-down convergence: if standing queue exceeds +50% of min_rtt AND
++            // delivered bandwidth is <75% of stale max_filter for 3 consecutive ~140ms
++            // windows (~0.45s), reset max_filter to the live bottleneck immediately so
++            // 200M->60M ISP throttling drains within ~2s instead of waiting 7 bloated RTTs.
++            let severe_bloat = !min_rtt.is_zero() && srtt > min_rtt + (min_rtt / 2);
++            if severe_bloat && delivered >= 32 * 1024 && cur_max > 0 && bandwidth * 4 < cur_max * 3 {
++                self.high_bloat_low_bw_strikes = self.high_bloat_low_bw_strikes.saturating_add(1);
++                if self.high_bloat_low_bw_strikes >= 3 {
++                    self.max_filter.reset();
++                    self.max_filter.update_max(current_round, bandwidth);
++                    self.high_bloat_low_bw_strikes = 0;
++                    self.window_start_time = Some(now);
++                    self.window_start_acked = self.total_acked;
++                    self.window_first_sent = None;
++                    self.window_last_sent = None;
++                    return;
++                }
++            } else {
++                self.high_bloat_low_bw_strikes = 0;
++            }
++
 +            let queue_saturated = !min_rtt.is_zero() && srtt > min_rtt + (min_rtt / 4);
 +            if ((!app_limited || queue_saturated) && delivered >= 32 * 1024)
-+                || bandwidth > self.max_filter.get()
++                || bandwidth > cur_max
 +            {
 +                self.max_filter.update_max(current_round, bandwidth);
 +            }
@@ -236,7 +264,7 @@
      }
  
      pub(crate) fn get_estimate(&self) -> u64 {
-@@ -84,8 +138,8 @@
+@@ -84,8 +166,8 @@
          if window_duration_ns == 0 {
              return None;
          }
@@ -354,7 +382,7 @@
 +                || self.last_rtt <= self.min_rtt + (self.min_rtt / 6);
 +            if queue_flat
 +                && self.probe_up_rounds < 8
-+                && cur_bw >= self.probe_up_bw.saturating_mul(115) / 100
++                && cur_bw >= self.probe_up_bw.saturating_mul(110) / 100
 +            {
 +                self.probe_up_bw = cur_bw;
 +                self.probe_up_rounds += 1;
@@ -403,23 +431,35 @@
          }
      }
  
-@@ -286,7 +317,14 @@
-         if bw == 0 {
+@@ -292,17 +323,16 @@
              return;
          }
--        let target_rate = (bw as f64 * self.pacing_gain as f64) as u64;
-+        // BBRv3 1% cruise pacing margin: pace at 0.99x during 1.0x cruise so standing
-+        // queues stay near zero while preserving full cwnd_gain=2.0 throughput headroom.
-+        let margin = if self.is_at_full_bandwidth && (self.pacing_gain - 1.0).abs() < f32::EPSILON {
-+            0.99
+ 
+-        // Pace at the rate of initial_window / RTT as soon as RTT measurements are
+-        // available.
+-        if self.pacing_rate == 0 && self.min_rtt.as_nanos() != 0 {
+-            self.pacing_rate =
+-                BandwidthEstimation::bw_from_delta(self.init_cwnd, self.min_rtt).unwrap();
+-            return;
+-        }
+-
+-        // Do not decrease the pacing rate during startup.
+-        if self.pacing_rate < target_rate {
+-            self.pacing_rate = target_rate;
++        // During Startup, floor pacing_rate at init_cwnd / min_rtt (e.g. 1 MiB / 280ms ~ 30M)
++        // so low-rate handshake/heartbeat samples never throttle cold-start flight 1.
++        let init_rate = if self.min_rtt.as_nanos() != 0 {
++            BandwidthEstimation::bw_from_delta(self.init_cwnd, self.min_rtt).unwrap_or(0)
 +        } else {
-+            1.0
++            0
 +        };
-+        let target_rate = (bw as f64 * self.pacing_gain as f64 * margin) as u64;
-         if self.is_at_full_bandwidth {
-             self.pacing_rate = target_rate;
-             return;
-@@ -324,10 +362,10 @@
++        let startup_rate = target_rate.max(init_rate);
++        if self.pacing_rate < startup_rate {
++            self.pacing_rate = startup_rate;
+         }
+     }
+ 
+@@ -324,10 +354,10 @@
          // time.
          if self.is_at_full_bandwidth {
              self.cwnd = target_window.min(self.cwnd + bytes_acked);
@@ -434,7 +474,7 @@
          }
  
          // Enforce the limits on the congestion window.
-@@ -370,7 +408,9 @@
+@@ -370,7 +400,9 @@
  
      /// <https://datatracker.ietf.org/doc/html/draft-cardwell-iccrg-bbr-congestion-control#section-4.3.2.2>
      fn check_if_full_bw_reached(&mut self, app_limited: bool) {
@@ -445,7 +485,7 @@
              return;
          }
          let target = (self.bw_at_last_round as f64 * K_STARTUP_GROWTH_TARGET as f64) as u64;
-@@ -383,9 +423,7 @@
+@@ -383,9 +415,7 @@
          }
  
          self.round_wo_bw_gain += 1;
@@ -456,7 +496,7 @@
              self.is_at_full_bandwidth = true;
          }
      }
-@@ -408,6 +446,7 @@
+@@ -408,6 +438,7 @@
          self.max_bandwidth
              .on_ack(now, sent, bytes, self.round_count, app_limited);
          self.acked_bytes += bytes;
@@ -464,7 +504,7 @@
          if self.is_min_rtt_expired(now, app_limited) || self.min_rtt > rtt.min() {
              self.min_rtt = rtt.min();
          }
-@@ -427,7 +466,13 @@
+@@ -427,7 +458,13 @@
              self.round_count,
              self.max_bandwidth.get_estimate(),
          );
@@ -479,7 +519,7 @@
          if let Some(largest_acked_packet) = largest_packet_num_acked {
              self.max_acked_packet_number = largest_acked_packet;
          }
-@@ -439,13 +484,38 @@
+@@ -439,13 +476,38 @@
              if is_round_start {
                  self.current_round_trip_end_packet_number = self.max_sent_packet_number;
                  self.round_count += 1;
@@ -521,7 +561,7 @@
          }
  
          if is_round_start && !self.is_at_full_bandwidth {
-@@ -489,6 +559,14 @@
+@@ -489,6 +551,14 @@
              return self.cwnd.min(self.recovery_window);
          }
          self.cwnd
@@ -536,7 +576,7 @@
      }
  
      fn metrics(&self) -> ControllerMetrics {
-@@ -636,10 +714,14 @@
+@@ -636,10 +706,14 @@
  
  // The gain used for the STARTUP, equal to 2/ln(2).
  const K_DEFAULT_HIGH_GAIN: f32 = 2.885;
