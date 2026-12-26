@@ -1,0 +1,96 @@
+--- a/mt_wifi/embedded/security/cmm_wpa.c
++++ b/mt_wifi/embedded/security/cmm_wpa.c
+@@ -2778,8 +2778,10 @@
+ 	if (pSecConfigSelf->ft_only)
+ 		CLEAR_NONFT_AKM(self_akmmap);
+ 
+-	if ((self_akmmap & pSecConfigEntry->AKMMap) > 0)
++	if ((self_akmmap & pSecConfigEntry->AKMMap) > 0) {
++		pSecConfigEntry->AKMMap &= self_akmmap;
+ 		return TRUE;
++	}
+ 
+ 	CLEAR_SEC_AKM(pSecConfigEntry->AKMMap);
+ 	return FALSE;
+@@ -5193,6 +5195,12 @@
+ 			if (IS_AKM_OWE(pSecConfig->AKMMap)) {
+ 				OWE_INFO *owe = &pSecConfig->owe;
+ 
++				if (owe->pmkid == NULL) {
++					MTWF_DBG(pAd, DBG_CAT_SEC, CATSEC_OWE, DBG_LVL_ERROR,
++						"OWE PMKID is NULL, abort Msg1\n");
++					os_free_mem(mpool);
++					return;
++				}
+ 				NdisMoveMemory(key_data_ptr + 6, owe->pmkid, LEN_PMKID);
+ 			} else
+ #endif /*CONFIG_OWE_SUPPORT*/
+@@ -5210,6 +5218,20 @@
+ 	}
+ 
+ #endif /* DOT11W_PMF_SUPPORT */
++#endif
++#ifdef CONFIG_AP_SUPPORT
++	{
++		UCHAR zero_pmk[LEN_PMK];
++
++		NdisZeroMemory(zero_pmk, sizeof(zero_pmk));
++		if (NdisEqualMemory(pSecConfig->PMK, zero_pmk, LEN_PMK)) {
++			MTWF_DBG(pAd, DBG_CAT_SEC, DBG_SUBCAT_ALL, DBG_LVL_ERROR,
++				"[ERROR] : Refusing to send Msg1 with all-zero PMK for STA("MACSTR")\n",
++				MAC2STR(pEntry->Addr));
++			os_free_mem(mpool);
++			return;
++		}
++	}
+ #endif
+ 	/* Make outgoing frame: Authenticator send to Supplicant */
+ 	MAKE_802_3_HEADER(Header802_3, pHandshake4Way->SAddr, pHandshake4Way->AAddr, EAPOL);
+--- a/mt_wifi/embedded/security/owe.c
++++ b/mt_wifi/embedded/security/owe.c
+@@ -28,8 +28,11 @@
+ 
+ 	SAE_BN_COPY(peer_pubkey_bn, &peer_pub_point->x);
+ 
+-	while (peer_pub_point->y == NULL)
+-		ecc_point_find_by_x(ec_group_bi, peer_pub_point->x, &peer_pub_point->y, TRUE);
++	if (ecc_point_find_by_x(ec_group_bi, peer_pub_point->x, &peer_pub_point->y, TRUE) == FALSE ||
++	    peer_pub_point->y == NULL) {
++		MTWF_DBG(NULL, DBG_CAT_SEC, CATSEC_OWE, DBG_LVL_ERROR, "x coordinate is not on curve\n");
++		goto err;
++	}
+ 
+ 	if (ecc_point_is_on_curve(ec_group_bi, peer_pub_point) == FALSE) {
+ 		MTWF_DBG(NULL, DBG_CAT_SEC, CATSEC_OWE, DBG_LVL_ERROR, "point is not on curve\n");
+@@ -41,6 +44,8 @@
+ 	ret = 1;
+ 
+ err:
++	if (!ret && peer_pub_point)
++		ecc_point_free(&peer_pub_point);
+ 	if (peer_pubkey_bn)
+ 		SAE_BN_FREE(&peer_pubkey_bn);
+ 
+@@ -172,7 +177,7 @@
+ 		return MLME_UNSPECIFY_FAIL;
+ 
+ 	if ((ext_ie_ptr->ext_ie_id == 0) && (ext_ie_ptr->length == 0))
+-		return MLME_SUCCESS;
++		return MLME_UNSPECIFY_FAIL;
+ 
+ 	if (ie_len <= 1 + sizeof(UINT16))
+ 		return MLME_UNSPECIFY_FAIL;
+--- a/mt_wifi/embedded/fsm/ap_mgmt_assoc.c
++++ b/mt_wifi/embedded/fsm/ap_mgmt_assoc.c
+@@ -1725,9 +1725,8 @@
+ 	ChBandIdx = HcGetBandByWdev(wdev);
+ 	if ((WdevBandIdx != ChBandIdx) || !RTMPEqualMemory(ie_list->Addr1,
+ 		pAd->ApCfg.MBSSID[pEntry->func_tb_idx].wdev.bssid, MAC_ADDR_LEN)) {
+-		MacTableDeleteEntry(pAd, pEntry->wcid, pEntry->Addr);
+-		MTWF_DBG(pAd, DBG_CAT_AP, DBG_SUBCAT_ALL, DBG_LVL_ERROR,
+-				"wcid%d exist in Band %d address-"MACSTR"  but Recv associte Band%d, CH%d address-"MACSTR"=> Del entry, please Send Auth first\n",
++		MTWF_DBG(pAd, DBG_CAT_AP, DBG_SUBCAT_ALL, DBG_LVL_INFO,
++				"wcid%d exist in Band %d address-"MACSTR"  but Recv associte Band%d, CH%d address-"MACSTR"=> Ignore, please Send Auth first\n",
+ 				pEntry->wcid, WdevBandIdx, MAC2STR(pAd->ApCfg.MBSSID[pEntry->func_tb_idx].wdev.bssid),
+ 				ChBandIdx, Elem->Channel, MAC2STR(ie_list->Addr1));
+ 		pEntry = NULL;

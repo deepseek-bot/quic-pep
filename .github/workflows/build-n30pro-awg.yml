@@ -1,0 +1,186 @@
+name: Build Netcore N30 Pro (PadavanOnly + AmneziaWG)
+
+on:
+  push:
+    branches:
+      - n30pro-firmware
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+
+    steps:
+      - name: Checkout firmware recipe branch
+        uses: actions/checkout@v4
+
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android /opt/hostedtoolcache/CodeQL
+          sudo docker image prune -af || true
+          sudo apt-get clean
+          df -h
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            ack autoconf automake autopoint binutils bison build-essential \
+            bzip2 ccache clang cmake cpio curl device-tree-compiler file flex \
+            g++ gawk gcc-multilib g++-multilib gettext git gperf help2man \
+            intltool libelf-dev libglib2.0-dev libgmp3-dev libltdl-dev libmpc-dev \
+            libmpfr-dev libncurses-dev libpython3-dev libreadline-dev libssl-dev \
+            libtool ninja-build p7zip-full patch pkgconf python3 python3-pyelftools \
+            python3-setuptools qemu-utils rsync squashfs-tools subversion swig \
+            texinfo unzip wget xmlto xxd zlib1g-dev zstd
+
+      - name: Clone PadavanOnly source
+        run: |
+          git clone --depth=1 -b openwrt-24.10-6.6 https://github.com/padavanonly/immortalwrt-mt798x-6.6.git openwrt
+          echo "UPSTREAM_SHA=$(git -C openwrt rev-parse --short HEAD)" >> "$GITHUB_ENV"
+          git -C openwrt log -1 --oneline
+
+      - name: Apply and dry-run verify custom mt_wifi patches
+        run: |
+          shopt -s nullglob
+          CUSTOM_PATCHES=("$GITHUB_WORKSPACE"/patches/mt_wifi/*.patch)
+          if [ ${#CUSTOM_PATCHES[@]} -gt 0 ]; then
+            rm -rf /tmp/mt_wifi_patch_check
+            cp -a openwrt/package/mtk/drivers/mt_wifi/src /tmp/mt_wifi_patch_check
+            for p in openwrt/package/mtk/drivers/mt_wifi/patches/*.patch; do
+              patch -p1 --batch --forward -d /tmp/mt_wifi_patch_check < "$p" >/dev/null
+            done
+            for p in "${CUSTOM_PATCHES[@]}"; do
+              echo "Verifying custom patch (0-fuzz): $(basename "$p")"
+              patch -p1 --batch --forward --fuzz=0 -d /tmp/mt_wifi_patch_check < "$p"
+              cp "$p" openwrt/package/mtk/drivers/mt_wifi/patches/
+            done
+            rm -rf /tmp/mt_wifi_patch_check
+          else
+            echo "No custom mt_wifi patches present; using upstream patches only."
+          fi
+
+      - name: Add iStore feed and AmneziaWG packages
+        run: |
+          if ! grep -q "^src-git istore " openwrt/feeds.conf.default; then
+            echo "src-git istore https://github.com/linkease/istore.git" >> openwrt/feeds.conf.default
+          fi
+          git clone --depth=1 https://github.com/Slava-Shchipunov/awg-openwrt.git /tmp/awg-openwrt
+          mkdir -p openwrt/package/amneziawg
+          cp -r /tmp/awg-openwrt/kmod-amneziawg /tmp/awg-openwrt/amneziawg-tools /tmp/awg-openwrt/luci-proto-amneziawg openwrt/package/amneziawg/
+
+      - name: Update and install feeds
+        run: |
+          cd openwrt
+          ./scripts/feeds update -a
+          ./scripts/feeds install -a
+
+      - name: Apply config and verify critical packages
+        run: |
+          cp "$GITHUB_WORKSPACE/netcore-n30-pro.config" openwrt/.config
+          cd openwrt
+          make defconfig
+          for sym in \
+            CONFIG_TARGET_DEVICE_mediatek_filogic_DEVICE_netcore_n30-pro=y \
+            CONFIG_PACKAGE_kmod-amneziawg=y \
+            CONFIG_PACKAGE_amneziawg-tools=y \
+            CONFIG_PACKAGE_luci-proto-amneziawg=y \
+            CONFIG_PACKAGE_kmod-mt_wifi=y \
+            CONFIG_PACKAGE_kmod-usb-net-rndis=y \
+            CONFIG_PACKAGE_kmod-usb-net-cdc-ether=y \
+            CONFIG_PACKAGE_tailscale=y \
+            CONFIG_PACKAGE_luci-app-openclash=y \
+            CONFIG_PACKAGE_luci-app-store=y \
+            CONFIG_PACKAGE_luci-app-turboacc-mtk=y \
+            CONFIG_PACKAGE_luci-app-mtwifi-cfg=y
+          do
+            if ! grep -qx "$sym" .config; then
+              echo "Missing required config symbol after make defconfig: $sym"
+              exit 1
+            fi
+          done
+
+      - name: Download package sources
+        run: |
+          cd openwrt
+          make download -j8
+          find dl -size -1024c -exec ls -l {} \;
+          find dl -size -1024c -exec rm -f {} \;
+          make download -j4
+
+      - name: Compile firmware
+        run: |
+          cd openwrt
+          make -j$(nproc) || make -j1 V=s
+
+      - name: Collect and verify build outputs
+        run: |
+          mkdir -p output/amneziawg-ipks
+          cp openwrt/bin/targets/mediatek/filogic/*netcore_n30-pro* output/
+          cp openwrt/bin/targets/mediatek/filogic/sha256sums output/ 2>/dev/null || true
+          cp openwrt/bin/targets/mediatek/filogic/config.buildinfo output/ 2>/dev/null || true
+          cp openwrt/.config output/final.config
+          find openwrt/bin/ -name "*amneziawg*.ipk" -exec cp {} output/amneziawg-ipks/ \;
+          tar --zstd -cf output/target-kmods.tar.zst -C openwrt/bin/targets/mediatek/filogic packages
+          ls -la output/*netcore_n30-pro*sysupgrade.bin
+          ls -la output/amneziawg-ipks/kmod-amneziawg*.ipk
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: netcore-n30-pro-amneziawg
+          path: output/
+          retention-days: 30
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          shopt -s nullglob
+          TAG="fw-$(date -u +%Y.%m.%d)-${GITHUB_SHA::7}"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            TAG="${TAG}-r${GITHUB_RUN_ATTEMPT}"
+          fi
+
+          NOTES_FILE="$(mktemp)"
+          {
+            echo "## Netcore N30 Pro Firmware (PadavanOnly 24.10-6.6 + AmneziaWG)"
+            echo ""
+            echo "- **Recipe Branch**: \`${GITHUB_REF_NAME}\` (\`${GITHUB_SHA::7}\`)"
+            echo "- **Upstream**: \`padavanonly/immortalwrt-mt798x-6.6\` (\`openwrt-24.10-6.6\` @ \`${UPSTREAM_SHA}\`)"
+            echo "- **Custom \`mt_wifi\` patches**:"
+            CUSTOM_PATCHES=("$GITHUB_WORKSPACE"/patches/mt_wifi/*.patch)
+            if [ ${#CUSTOM_PATCHES[@]} -gt 0 ]; then
+              for p in "${CUSTOM_PATCHES[@]}"; do
+                echo "  - \`$(basename "$p")\`"
+              done
+            else
+              echo "  - *(none — upstream only)*"
+            fi
+            if [ -f output/sha256sums ]; then
+              echo ""
+              echo "### SHA256"
+              echo '```'
+              cat output/sha256sums
+              echo '```'
+            fi
+          } > "$NOTES_FILE"
+
+          ASSETS=(
+            output/*netcore_n30-pro*sysupgrade.bin
+            output/*netcore_n30-pro*initramfs-recovery.itb
+            output/sha256sums
+            output/config.buildinfo
+            output/target-kmods.tar.zst
+            output/amneziawg-ipks/*.ipk
+          )
+
+          gh release create "$TAG" \
+            --target "$GITHUB_SHA" \
+            --latest=false \
+            --title "Netcore N30 Pro Firmware (${TAG})" \
+            --notes-file "$NOTES_FILE" \
+            "${ASSETS[@]}"
