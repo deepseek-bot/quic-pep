@@ -1,9 +1,9 @@
 use crate::asym::AsymServerSocket;
 use crate::obfs::wrap_udp_socket;
 use crate::proto::{
-    build_transport_config, crypto_provider, ct_eq, load_psk, parse_v6_prefix,
+    build_transport_config, crypto_provider, ct_eq, encode_pong_stats, load_psk, parse_v6_prefix,
     read_relay_header_ext, relay_bidi, v6_in_prefix, RelayTarget, ALPN_H3, CTRL_AUTH_OK,
-    CTRL_MAGIC, CTRL_PING, CTRL_PONG, PSK_LEN,
+    CTRL_MAGIC, CTRL_PING, CTRL_PONG, PING_FLAG_WANT_STATS, PSK_LEN,
 };
 use crate::sock::{bind_udp_socket, connect_tcp_v4, connect_tcp_v6_transparent};
 use crate::stripe::{
@@ -215,6 +215,7 @@ async fn handle_connection(
         }
     }
 
+    let path_stats_hb = Arc::new(ServerPathStats::new(&conn));
     let group_slot: Arc<std::sync::Mutex<Option<([u8; GROUP_ID_LEN], Arc<ServerPathStats>)>>> =
         Arc::new(std::sync::Mutex::new(None));
     let conn_hb = conn.clone();
@@ -225,15 +226,24 @@ async fn handle_connection(
         loop {
             match ctrl_recv.read_exact(&mut cmd).await {
                 Ok(()) if cmd[0] == CTRL_PING => {
-                    let mut seq = [0u8; 8];
-                    if ctrl_recv.read_exact(&mut seq).await.is_err() {
+                    let mut seq_bytes = [0u8; 8];
+                    if ctrl_recv.read_exact(&mut seq_bytes).await.is_err() {
                         break;
                     }
-                    let mut pong = [0u8; 9];
-                    pong[0] = CTRL_PONG;
-                    pong[1..9].copy_from_slice(&seq);
-                    if ctrl_send.write_all(&pong).await.is_err() {
-                        break;
+                    let seq = u64::from_be_bytes(seq_bytes);
+                    if (seq & PING_FLAG_WANT_STATS) != 0 {
+                        let (dl_loss, dl_mbps) = path_stats_hb.report_for_peer(&conn_hb);
+                        let pong = encode_pong_stats(seq, dl_loss, dl_mbps);
+                        if ctrl_send.write_all(&pong).await.is_err() {
+                            break;
+                        }
+                    } else {
+                        let mut pong = [0u8; 9];
+                        pong[0] = CTRL_PONG;
+                        pong[1..9].copy_from_slice(&seq_bytes);
+                        if ctrl_send.write_all(&pong).await.is_err() {
+                            break;
+                        }
                     }
                 }
                 Ok(()) if cmd[0] == CTRL_JOIN_GROUP => {
@@ -241,7 +251,11 @@ async fn handle_connection(
                     if ctrl_recv.read_exact(&mut gid).await.is_err() {
                         break;
                     }
-                    let stats = reg_hb.register(gid, conn_hb.clone());
+                    let stats = reg_hb.register_with_stats(
+                        gid,
+                        conn_hb.clone(),
+                        path_stats_hb.clone(),
+                    );
                     *group_slot_hb.lock().unwrap() = Some((gid, stats));
                     eprintln!(
                         "INFO mp-stripe joined group {:02x}{:02x} from {}",

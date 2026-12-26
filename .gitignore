@@ -5,3 +5,4 @@ Cargo.lock
 *.key
 *.pem
 *.crt
+.agent-backup/

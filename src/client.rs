@@ -1,9 +1,11 @@
 use crate::asym::{encode_header, probe_direct_v4, AsymClientSocket, KIND_PUNCH};
 use crate::obfs::wrap_udp_socket;
 use crate::proto::{
-    build_asym_transport_config, build_client_transport_config, crypto_provider, load_psk,
-    parse_port_range, relay_bidi_tracked, write_mp_relay_header, write_relay_header, RelayTarget,
-    ALPN_H3, CTRL_AUTH_OK, CTRL_MAGIC, CTRL_PING, CTRL_PONG, PSK_LEN,
+    build_asym_transport_config, build_client_transport_config, crypto_provider,
+    decode_pong_stats_payload, load_psk, parse_port_range, relay_bidi_tracked,
+    write_mp_relay_header, write_relay_header, PeerDownlinkStats, RelayTarget, ALPN_H3,
+    CTRL_AUTH_OK, CTRL_MAGIC, CTRL_PING, CTRL_PONG, CTRL_PONG_STATS, PING_FLAG_WANT_STATS,
+    PSK_LEN,
 };
 use crate::sock::{bind_tproxy_v4, bind_tproxy_v6, bind_udp_socket, tune_tcp};
 use crate::stripe::{
@@ -94,8 +96,8 @@ const STREAM_BUSY_BYTES_PER_TICK: usize = 16 * 1024;
 const STREAM_BUSY_HOLD_TICKS: u8 = 3;
 const RECENT_OPEN_WINDOW: Duration = Duration::from_millis(1200);
 const INITIAL_BW_EST_MBPS: f64 = 30.0;
-const IDLE_HIGH_BW_ANCHOR_MBPS: f64 = 60.0;
-const IDLE_HIGH_BW_STALE_SECS: u64 = 180;
+const IDLE_HIGH_BW_ANCHOR_MBPS: f64 = 80.0;
+const IDLE_HIGH_BW_STALE_SECS: u64 = 600;
 const MIN_BW_EST_MBPS: f64 = 5.0;
 const MAX_BW_EST_MBPS: f64 = 500.0;
 
@@ -115,6 +117,7 @@ struct PathMetrics {
     rx_mbps: f64,
     tx_mbps: f64,
     est_bw_mbps: f64,
+    peer_dl_loss: f64,
     health: f64,
     ramp_progress: f64,
     hb_misses: u32,
@@ -122,6 +125,23 @@ struct PathMetrics {
     last_explore_at: Option<Instant>,
     connected_at: Instant,
     recent_opens: VecDeque<Instant>,
+}
+
+fn loss_health_penalty(loss_rate: f64, black_holes: u64) -> f64 {
+    if black_holes > 0 {
+        return 0.40;
+    }
+    if loss_rate <= 0.01 {
+        1.0
+    } else if loss_rate <= 0.05 {
+        // 1% -> 1.00, 5% -> 0.75
+        1.0 - (loss_rate - 0.01) * (0.25 / 0.04)
+    } else if loss_rate <= 0.15 {
+        // 5% -> 0.75, 15% -> 0.25
+        0.75 - (loss_rate - 0.05) * (0.50 / 0.10)
+    } else {
+        0.20
+    }
 }
 
 struct TelemetrySample {
@@ -155,6 +175,7 @@ impl PathMetrics {
             rx_mbps: 0.0,
             tx_mbps: 0.0,
             est_bw_mbps: initial_est_bw.clamp(MIN_BW_EST_MBPS, MAX_BW_EST_MBPS),
+            peer_dl_loss: 0.0,
             health: 1.0,
             ramp_progress: initial_ramp.clamp(RAMP_INITIAL_RECOVERY, 1.0),
             hb_misses: 0,
@@ -181,7 +202,7 @@ impl PathMetrics {
         self.recent_opens.push_back(now);
     }
 
-    fn record_hb_ok(&mut self, rtt_ms: u64) {
+    fn record_hb_ok(&mut self, rtt_ms: u64, peer_stats: Option<PeerDownlinkStats>) {
         let sample = (rtt_ms as f64).max(1.0);
         let diff = (sample - self.rtt_ms).abs();
         self.jitter_ms = 0.75 * self.jitter_ms + 0.25 * diff;
@@ -190,6 +211,21 @@ impl PathMetrics {
             self.base_rtt_ms = 0.65 * self.base_rtt_ms + 0.35 * sample;
         }
         self.hb_misses = 0;
+
+        if let Some(ps) = peer_stats {
+            let reported = ps.loss_rate.clamp(0.0, 1.0);
+            // Fast attack on newly reported server-side downlink loss, smooth decay on clean
+            // reports so a chronically lossy lane does not look 100% healthy between bursts,
+            // while recovering cleanly once the underlying route actually stabilizes.
+            if reported >= self.peer_dl_loss {
+                self.peer_dl_loss = 0.25 * self.peer_dl_loss + 0.75 * reported;
+            } else {
+                self.peer_dl_loss = 0.70 * self.peer_dl_loss + 0.30 * reported;
+                if self.peer_dl_loss < 0.001 {
+                    self.peer_dl_loss = 0.0;
+                }
+            }
+        }
     }
 
     fn record_hb_miss(&mut self, misses: u32) {
@@ -230,18 +266,12 @@ impl PathMetrics {
         let queue_delta_ms = (self.rtt_ms - self.base_rtt_ms).max(0.0);
         let queue_inflation = queue_delta_ms / self.base_rtt_ms.max(10.0);
 
-        // Continuous health score [0.10, 1.0]
+        // Continuous health score [0.10, 1.0], combining both local uplink loss and
+        // server-reported downlink loss symmetrically across all lanes.
+        let eff_loss = s.loss_rate.max(self.peer_dl_loss);
         let rtt_ratio = (self.base_rtt_ms / self.rtt_ms.max(1.0)).clamp(0.45, 1.0);
         let miss_penalty = 0.5_f64.powi(self.hb_misses as i32);
-        let loss_penalty = if s.black_holes > 0 {
-            0.40
-        } else if s.loss_rate > 0.08 {
-            0.50
-        } else if s.loss_rate > 0.03 {
-            0.75
-        } else {
-            1.0
-        };
+        let loss_penalty = loss_health_penalty(eff_loss, s.black_holes);
         let target_health = (rtt_ratio * miss_penalty * loss_penalty).clamp(0.10, 1.0);
         if target_health < self.health {
             self.health = 0.40 * self.health + 0.60 * target_health;
@@ -259,7 +289,7 @@ impl PathMetrics {
         let heavy_rtt_bloat = queue_inflation > 0.70 && queue_delta_ms > 120.0;
         let hard_stressed = self.hb_misses >= 2
             || s.black_holes > 0
-            || s.loss_rate > 0.04
+            || eff_loss > 0.04
             || (heavy_rtt_bloat && inst_load_mbps > 5.0);
         let stressed = hard_stressed || self.hb_misses > 0;
         if hard_stressed {
@@ -270,7 +300,7 @@ impl PathMetrics {
         } else if !stressed && self.ramp_progress < 1.0 {
             let base_step = dt / (s.ramp_secs.max(10) as f64);
             let clean_traffic_boost =
-                if inst_load_mbps >= 2.0 && !heavy_rtt_bloat && queue_delta_ms < 100.0 && s.loss_rate < 0.01 {
+                if inst_load_mbps >= 2.0 && !heavy_rtt_bloat && queue_delta_ms < 100.0 && eff_loss < 0.01 {
                     1.0 + (load_mbps / 25.0).min(3.0)
                 } else {
                     1.0
@@ -285,7 +315,7 @@ impl PathMetrics {
             self.last_measured_at = Some(s.now);
             let congested = s.black_holes > 0
                 || self.hb_misses > 0
-                || s.loss_rate > 0.02
+                || eff_loss > 0.02
                 || (queue_inflation > 0.22 && queue_delta_ms > 45.0);
 
             if s.inst_rx_mbps > self.est_bw_mbps {
@@ -294,7 +324,7 @@ impl PathMetrics {
                     .min(MAX_BW_EST_MBPS);
             } else if congested && s.busy_streams >= 1 {
                 // Queue buildup or loss under active downlink load -> converge onto true bottleneck capacity
-                let pull = if s.black_holes > 0 || s.loss_rate > 0.05 {
+                let pull = if s.black_holes > 0 || eff_loss > 0.05 {
                     0.30
                 } else {
                     0.18
@@ -305,7 +335,7 @@ impl PathMetrics {
             } else if s.busy_streams >= 1
                 && self.rx_mbps >= self.est_bw_mbps * 0.65
                 && queue_inflation < 0.10
-                && s.loss_rate < 0.01
+                && eff_loss < 0.01
             {
                 // Clean downlink delivery approaching estimate with flat RTT -> probe remaining headroom upward
                 let growth = (self.est_bw_mbps * 0.12 + 3.0) * dt;
@@ -321,8 +351,9 @@ impl PathMetrics {
             // Pure upload in progress: keep downlink `est_bw_mbps` intact.
         } else {
             // Stale idle path that was previously throttled low gently relaxes toward neutral prior;
-            // likewise, a long-idle path carrying a stale benchmark peak (>60M) relaxes gently
-            // toward a neutral anchor so it does not starve its peer of short web flows forever.
+            // likewise, a long-idle path carrying a stale benchmark peak (>80M) relaxes very gently
+            // (~23 min half-life after 10 min idle) so short browsing pauses never erase proven
+            // capacity gaps, while multi-hour day/evening shifts still adapt symmetrically.
             let idle_secs = match self.last_measured_at {
                 Some(t) => s.now.duration_since(t).as_secs(),
                 None => s.now.duration_since(self.connected_at).as_secs(),
@@ -339,7 +370,7 @@ impl PathMetrics {
                 && idle_secs >= IDLE_HIGH_BW_STALE_SECS
                 && self.est_bw_mbps > IDLE_HIGH_BW_ANCHOR_MBPS
             {
-                let relax = (0.004 * dt).min(0.02);
+                let relax = (0.0005 * dt).min(0.01);
                 self.est_bw_mbps =
                     (1.0 - relax) * self.est_bw_mbps + relax * IDLE_HIGH_BW_ANCHOR_MBPS;
             }
@@ -448,6 +479,7 @@ impl ActivePath {
             rx_mbps: m.rx_mbps,
             tx_mbps: m.tx_mbps,
             est_bw_mbps: m.est_bw_mbps,
+            loss_rate: m.peer_dl_loss,
             health: m.health,
             ramp_progress: m.ramp_progress,
             open_streams: self.open_streams.load(Ordering::Relaxed),
@@ -466,6 +498,7 @@ struct PathSnapshot {
     rx_mbps: f64,
     tx_mbps: f64,
     est_bw_mbps: f64,
+    loss_rate: f64,
     health: f64,
     ramp_progress: f64,
     open_streams: usize,
@@ -544,7 +577,16 @@ fn path_score(me: &PathSnapshot, peer: &PathSnapshot, now: Instant) -> (f64, boo
         }
     }
 
-    let effective_rtt = me.rtt_ms.max(10.0) + 1.5 * me.jitter_ms.max(0.0);
+    // Probabilistic retransmission latency penalty for a ~16 KiB (~12-pkt) burst:
+    // 0% loss -> 0ms (zero impact on clean jittery cellular links);
+    // sustained downlink loss inflates effective RTT symmetrically regardless of lane.
+    let loss_retx_ms = if me.loss_rate > 0.005 {
+        let p_retx = 1.0 - (1.0 - me.loss_rate.clamp(0.0, 0.99)).powi(12);
+        p_retx * me.rtt_ms.max(10.0)
+    } else {
+        0.0
+    };
+    let effective_rtt = me.rtt_ms.max(10.0) + 1.5 * me.jitter_ms.max(0.0) + loss_retx_ms;
     let rtt_denom = effective_rtt.powf(RTT_EXPONENT);
     let health_weight = me.health.clamp(0.10, 1.0);
     // `base_bw` already scales linearly with `me.health` via `effective_capacity`;
@@ -894,7 +936,7 @@ async fn run_nft_script(script: &Option<PathBuf>, action: &str) {
 struct HeartbeatClient {
     send: quinn::SendStream,
     recv: quinn::RecvStream,
-    buf: [u8; 9],
+    buf: [u8; 13],
     filled: usize,
     next_seq: u64,
 }
@@ -904,7 +946,7 @@ impl HeartbeatClient {
         Self {
             send,
             recv,
-            buf: [0u8; 9],
+            buf: [0u8; 13],
             filled: 0,
             next_seq: 1,
         }
@@ -920,15 +962,19 @@ impl HeartbeatClient {
         Ok(())
     }
 
-    async fn ping(&mut self, timeout: Duration) -> Result<u64> {
+    async fn ping(&mut self, timeout: Duration) -> Result<(u64, Option<PeerDownlinkStats>)> {
         let seq = self.next_seq;
-        self.next_seq = self.next_seq.wrapping_add(1);
+        self.next_seq = self.next_seq.wrapping_add(1) & !PING_FLAG_WANT_STATS;
+        if self.next_seq == 0 {
+            self.next_seq = 1;
+        }
+        let wire_seq = seq | PING_FLAG_WANT_STATS;
         let start = Instant::now();
         let deadline = tokio::time::Instant::now() + timeout;
 
         let mut ping = [0u8; 9];
         ping[0] = CTRL_PING;
-        ping[1..9].copy_from_slice(&seq.to_be_bytes());
+        ping[1..9].copy_from_slice(&wire_seq.to_be_bytes());
         tokio::time::timeout_at(deadline, self.send.write_all(&ping))
             .await
             .context("heartbeat write timeout")??;
@@ -937,7 +983,7 @@ impl HeartbeatClient {
             while self.filled < 9 {
                 let n = tokio::time::timeout_at(
                     deadline,
-                    self.recv.read(&mut self.buf[self.filled..]),
+                    self.recv.read(&mut self.buf[self.filled..9]),
                 )
                 .await
                 .context("heartbeat read timeout")??
@@ -947,14 +993,42 @@ impl HeartbeatClient {
                 }
                 self.filled += n;
             }
+
+            let frame_len = match self.buf[0] {
+                CTRL_PONG => 9,
+                CTRL_PONG_STATS => 13,
+                other => {
+                    self.filled = 0;
+                    bail!("unexpected heartbeat reply 0x{:02x}", other);
+                }
+            };
+
+            while self.filled < frame_len {
+                let n = tokio::time::timeout_at(
+                    deadline,
+                    self.recv.read(&mut self.buf[self.filled..frame_len]),
+                )
+                .await
+                .context("heartbeat stats read timeout")??
+                .ok_or_else(|| anyhow!("heartbeat stream closed by peer"))?;
+                if n == 0 {
+                    bail!("heartbeat stream EOF");
+                }
+                self.filled += n;
+            }
             self.filled = 0;
 
-            if self.buf[0] != CTRL_PONG {
-                bail!("unexpected heartbeat reply 0x{:02x}", self.buf[0]);
-            }
-            let echo_seq = u64::from_be_bytes(self.buf[1..9].try_into().unwrap());
+            let echo_seq = u64::from_be_bytes(self.buf[1..9].try_into().unwrap())
+                & !PING_FLAG_WANT_STATS;
+            let peer_stats = if self.buf[0] == CTRL_PONG_STATS {
+                let payload: [u8; 4] = self.buf[9..13].try_into().unwrap();
+                Some(decode_pong_stats_payload(&payload))
+            } else {
+                None
+            };
+
             if echo_seq == seq {
-                return Ok(start.elapsed().as_millis() as u64);
+                return Ok((start.elapsed().as_millis() as u64, peer_stats));
             }
             if echo_seq < seq {
                 continue;
@@ -1014,7 +1088,7 @@ async fn dial_and_auth(
     }
 
     let mut hb = HeartbeatClient::new(ctrl_send, ctrl_recv);
-    let rtt = hb
+    let (rtt, _) = hb
         .ping(Duration::from_secs(4))
         .await
         .with_context(|| format!("initial heartbeat failed on {}", addr))?;
@@ -1058,7 +1132,7 @@ async fn run_probation(
         }
 
         match sess.hb.ping(timeout).await {
-            Ok(rtt) => {
+            Ok((rtt, _)) => {
                 sess.init_rtt_ms = rtt;
             }
             Err(e) => {
@@ -1135,7 +1209,7 @@ async fn monitor_heartbeat(
             }
             res = hb.ping(HB_TIMEOUT) => {
                 match res {
-                    Ok(rtt) => {
+                    Ok((rtt, peer_stats)) => {
                         if consecutive_misses > 0 {
                             eprintln!(
                                 "INFO heartbeat recovered on {} after {} miss(es) (rtt={}ms)",
@@ -1144,7 +1218,7 @@ async fn monitor_heartbeat(
                         }
                         consecutive_misses = 0;
                         if let Some(m) = &metrics {
-                            m.lock().unwrap().record_hb_ok(rtt);
+                            m.lock().unwrap().record_hb_ok(rtt, peer_stats);
                         }
                     }
                     Err(e) => {
@@ -1251,8 +1325,13 @@ async fn run_dual_stats_logger(state: Arc<SharedState>, lane_names: Vec<String>)
                     if m.rx_mbps >= 0.2 || m.tx_mbps >= 0.2 || open > 0 || m.ramp_progress < 0.999 {
                         any_active = true;
                     }
+                    let dl_note = if m.peer_dl_loss >= 0.005 {
+                        format!(" dl_loss={:.1}%", m.peer_dl_loss * 100.0)
+                    } else {
+                        String::new()
+                    };
                     parts.push(format!(
-                        "{}=[UP rtt={:.0}ms(base={:.0}) rx={:.1}M tx={:.1}M est={:.0}M st={}/{} ramp={:.0}% hp={:.2}]",
+                        "{}=[UP rtt={:.0}ms(base={:.0}) rx={:.1}M tx={:.1}M est={:.0}M st={}/{} ramp={:.0}% hp={:.2}{}]",
                         ap.lane_name,
                         m.rtt_ms,
                         m.base_rtt_ms,
@@ -1262,7 +1341,8 @@ async fn run_dual_stats_logger(state: Arc<SharedState>, lane_names: Vec<String>)
                         busy,
                         open,
                         m.ramp_progress * 100.0,
-                        m.health
+                        m.health,
+                        dl_note
                     ));
                 }
             }
@@ -2600,6 +2680,7 @@ mod tests {
             rx_mbps: rx,
             tx_mbps: 0.0,
             est_bw_mbps: est,
+            loss_rate: 0.0,
             health,
             ramp_progress: ramp,
             open_streams: open,
@@ -2831,9 +2912,9 @@ mod tests {
         let start = Instant::now();
         let mut m = PathMetrics::new_with_bw(325, 1.0, 170.0, start);
         m.last_measured_at = Some(start);
-        // After 5 minutes idle, stale 170M peak relaxes downward toward 60M anchor
-        for step in 1..=240 {
-            let now = start + Duration::from_secs(180 + step);
+        // Short 5-minute browsing pause must preserve proven capacity advantage
+        for step in 1..=300 {
+            let now = start + Duration::from_secs(step);
             m.update_telemetry(&TelemetrySample {
                 dt_secs: 1.0,
                 inst_rx_mbps: 0.0,
@@ -2847,10 +2928,112 @@ mod tests {
             });
         }
         assert!(
-            m.est_bw_mbps < 120.0 && m.est_bw_mbps >= IDLE_HIGH_BW_ANCHOR_MBPS,
-            "stale high est_bw should relax gently toward 60M anchor (got {:.1}M)",
+            (m.est_bw_mbps - 170.0).abs() < 0.1,
+            "5-minute browsing pause must not erase proven est_bw (got {:.1}M)",
             m.est_bw_mbps
         );
+
+        // After 40 minutes idle (30 min past 10-min stale threshold), relax gently toward 80M anchor
+        for step in 1..=1800 {
+            let now = start + Duration::from_secs(IDLE_HIGH_BW_STALE_SECS + step);
+            m.update_telemetry(&TelemetrySample {
+                dt_secs: 1.0,
+                inst_rx_mbps: 0.0,
+                inst_tx_mbps: 0.0,
+                conn_rtt_ms: Some(325.0),
+                loss_rate: 0.0,
+                black_holes: 0,
+                busy_streams: 0,
+                ramp_secs: 120,
+                now,
+            });
+        }
+        assert!(
+            m.est_bw_mbps < 130.0 && m.est_bw_mbps >= IDLE_HIGH_BW_ANCHOR_MBPS,
+            "stale high est_bw should relax gently toward 80M anchor after long idle (got {:.1}M)",
+            m.est_bw_mbps
+        );
+    }
+
+    #[test]
+    fn peer_downlink_loss_steers_traffic_away_symmetrically_regardless_of_lane() {
+        let start = Instant::now();
+        // Case 1: v6 has 14% server-reported downlink loss while v4 is clean (0%)
+        let mut m4 = PathMetrics::new_with_bw(280, 1.0, 60.0, start);
+        let mut m6 = PathMetrics::new_with_bw(320, 1.0, 60.0, start);
+        for step in 1..=3 {
+            let now = start + Duration::from_secs(step * 3);
+            m4.record_hb_ok(282, Some(PeerDownlinkStats { loss_rate: 0.0, tx_mbps: 100.0 }));
+            m6.record_hb_ok(325, Some(PeerDownlinkStats { loss_rate: 0.14, tx_mbps: 50.0 }));
+            m4.update_telemetry(&TelemetrySample {
+                dt_secs: 0.5,
+                inst_rx_mbps: 0.0,
+                inst_tx_mbps: 0.0,
+                conn_rtt_ms: Some(282.0),
+                loss_rate: 0.0,
+                black_holes: 0,
+                busy_streams: 0,
+                ramp_secs: 120,
+                now,
+            });
+            m6.update_telemetry(&TelemetrySample {
+                dt_secs: 0.5,
+                inst_rx_mbps: 0.0,
+                inst_tx_mbps: 0.0,
+                conn_rtt_ms: Some(325.0),
+                loss_rate: 0.0,
+                black_holes: 0,
+                busy_streams: 0,
+                ramp_secs: 120,
+                now,
+            });
+        }
+        assert!(m4.health > 0.90 && m6.health < 0.50, "v6 health should drop on 14% dl loss (v4={:.2} v6={:.2})", m4.health, m6.health);
+        let mut s4 = mk_snap(m4.rtt_ms, 0.0, m4.est_bw_mbps, m4.health, 1.0, 1, 1, 2, Some(start));
+        s4.loss_rate = m4.peer_dl_loss;
+        let mut s6 = mk_snap(m6.rtt_ms, 0.0, m6.est_bw_mbps, m6.health, 1.0, 0, 0, 0, Some(start));
+        s6.loss_rate = m6.peer_dl_loss;
+        let dec1 = decide_dual_path(&s4, &s6, start + Duration::from_secs(60));
+        assert_eq!(dec1.chosen, PathKind::V4, "clean v4 must win over 14% dl-loss v6 even with recent opens");
+        assert!(!dec1.used_explore, "lossy lane (hp<0.60) must not trigger UCB exploration");
+
+        // Case 2 (exact symmetric mirror): v4 has 14% downlink loss while v6 is clean (0%)
+        let mut m4_bad = PathMetrics::new_with_bw(280, 1.0, 60.0, start);
+        let mut m6_clean = PathMetrics::new_with_bw(320, 1.0, 60.0, start);
+        for step in 1..=3 {
+            let now = start + Duration::from_secs(step * 3);
+            m4_bad.record_hb_ok(282, Some(PeerDownlinkStats { loss_rate: 0.14, tx_mbps: 50.0 }));
+            m6_clean.record_hb_ok(325, Some(PeerDownlinkStats { loss_rate: 0.0, tx_mbps: 100.0 }));
+            m4_bad.update_telemetry(&TelemetrySample {
+                dt_secs: 0.5,
+                inst_rx_mbps: 0.0,
+                inst_tx_mbps: 0.0,
+                conn_rtt_ms: Some(282.0),
+                loss_rate: 0.0,
+                black_holes: 0,
+                busy_streams: 0,
+                ramp_secs: 120,
+                now,
+            });
+            m6_clean.update_telemetry(&TelemetrySample {
+                dt_secs: 0.5,
+                inst_rx_mbps: 0.0,
+                inst_tx_mbps: 0.0,
+                conn_rtt_ms: Some(325.0),
+                loss_rate: 0.0,
+                black_holes: 0,
+                busy_streams: 0,
+                ramp_secs: 120,
+                now,
+            });
+        }
+        assert!(m4_bad.health < 0.50 && m6_clean.health > 0.90, "v4 health should drop symmetrically on 14% dl loss");
+        let mut s4b = mk_snap(m4_bad.rtt_ms, 0.0, m4_bad.est_bw_mbps, m4_bad.health, 1.0, 0, 0, 0, Some(start));
+        s4b.loss_rate = m4_bad.peer_dl_loss;
+        let mut s6c = mk_snap(m6_clean.rtt_ms, 0.0, m6_clean.est_bw_mbps, m6_clean.health, 1.0, 1, 1, 1, Some(start));
+        s6c.loss_rate = m6_clean.peer_dl_loss;
+        let dec2 = decide_dual_path(&s4b, &s6c, start + Duration::from_secs(60));
+        assert_eq!(dec2.chosen, PathKind::V6, "clean v6 must symmetrically win when v4 has 14% dl loss");
     }
 
     #[test]

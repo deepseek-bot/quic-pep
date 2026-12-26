@@ -32,10 +32,15 @@ const DEFAULT_MAX_SIBLING_RTT_DIFF_MS: f64 = 100.0;
 const SEC_LOSS_GRACE_MS: u64 = 600;
 const SEC_RTT_GRACE_MS: u64 = 1000;
 /// Strict loss gate for single-flow striping: a 64 KiB chunk spans ~50 QUIC packets,
-/// so >5% loss causes >92% per-chunk retransmission probability and head-of-line stalls
-/// clean sibling lanes inside the client reorder buffer.
-const MAX_OPEN_LOSS_RATE: f64 = 0.05;
+/// so even 5% loss causes >92% per-chunk retransmission probability and head-of-line stalls
+/// clean sibling lanes inside the client reorder buffer. Admit only cleanly probing lanes
+/// (<= 2.5% loss) and evict above 8%.
+const MAX_OPEN_LOSS_RATE: f64 = 0.025;
 const MAX_KEEP_LOSS_RATE: f64 = 0.08;
+const HIGH_LOSS_COOLDOWN_BASE_SECS: u64 = 10;
+const HIGH_LOSS_COOLDOWN_MAX_SECS: u64 = 120;
+const HIGH_LOSS_STRIKE_RESET_SECS: u64 = 180;
+const HIGH_LOSS_CLEAN_RESET_PKTS: u64 = 120;
 const PATH_CHANNEL_CAP: usize = 4;
 const SEC_RETRY_INTERVAL_SECS: u64 = 2;
 const MAX_VIRTUAL_BACKLOG_MS: u64 = 800;
@@ -584,6 +589,25 @@ struct ServerPathInner {
     last_rtt_ms: f64,
     last_cwnd: u64,
     drain_deadline: Instant,
+    high_loss_strikes: u32,
+    cooldown_until: Option<Instant>,
+    last_high_loss_at: Option<Instant>,
+    clean_pkts_since_strike: u64,
+}
+
+fn high_loss_cooldown_secs(strikes: u32) -> u64 {
+    match strikes {
+        0 => 0,
+        1 => HIGH_LOSS_COOLDOWN_BASE_SECS,
+        2 => 30,
+        3 => 60,
+        _ => HIGH_LOSS_COOLDOWN_MAX_SECS,
+    }
+}
+
+fn should_evict_secondary_for_loss(primary_loss: f64, secondary_loss: f64) -> bool {
+    secondary_loss > MAX_KEEP_LOSS_RATE
+        && (secondary_loss >= primary_loss || secondary_loss > 0.15)
 }
 
 fn decay_idle_loss(loss: f64, dt_secs: f64) -> f64 {
@@ -621,9 +645,42 @@ impl ServerPathStats {
                 last_rtt_ms: rtt_ms,
                 last_cwnd: s.path.cwnd.max(64 * 1024),
                 drain_deadline: now,
+                high_loss_strikes: 0,
+                cooldown_until: None,
+                last_high_loss_at: None,
+                clean_pkts_since_strike: 0,
             }),
             queued_bytes: AtomicUsize::new(0),
         }
+    }
+
+    /// Record a `high_loss` striping eviction on this lane and return its adaptive cooldown (secs).
+    /// Concurrent evictions from multiple flows during the same loss burst share one strike.
+    pub fn record_high_loss_eviction(&self) -> u64 {
+        let mut g = self.inner.lock().unwrap();
+        let now = Instant::now();
+        if let Some(until) = g.cooldown_until {
+            if until > now {
+                return until.duration_since(now).as_secs().max(1);
+            }
+        }
+        g.high_loss_strikes = g.high_loss_strikes.saturating_add(1).min(8);
+        let cd = high_loss_cooldown_secs(g.high_loss_strikes);
+        g.cooldown_until = Some(now + Duration::from_secs(cd));
+        g.last_high_loss_at = Some(now);
+        g.clean_pkts_since_strike = 0;
+        cd
+    }
+
+    pub fn in_high_loss_cooldown(&self) -> bool {
+        let g = self.inner.lock().unwrap();
+        g.cooldown_until.map_or(false, |until| Instant::now() < until)
+    }
+
+    /// Snapshot server-side downlink loss & rate for piggybacking on `CTRL_PONG_STATS`.
+    pub fn report_for_peer(&self, conn: &Connection) -> (f64, f64) {
+        let snap = self.snapshot(conn);
+        (snap.loss_rate, snap.rate_bps / 1_000_000.0)
     }
 
     pub fn add_queued(&self, n: usize) {
@@ -663,8 +720,6 @@ impl ServerPathStats {
             let d_sent = s.path.sent_packets.saturating_sub(g.prev_sent_pkts);
             let d_lost = s.path.lost_packets.saturating_sub(g.prev_lost_pkts);
             g.prev_tx_bytes = s.udp_tx.bytes;
-            g.prev_sent_pkts = s.path.sent_packets;
-            g.prev_lost_pkts = s.path.lost_packets;
             g.last_sample = now;
 
             let rtt_ms = (s.path.rtt.as_secs_f64() * 1000.0).clamp(1.0, 2000.0);
@@ -677,13 +732,40 @@ impl ServerPathStats {
             }
             g.last_cwnd = s.path.cwnd.max(32 * 1024);
 
+            // Accumulate sent/lost packets until at least 10 packets have been sent so
+            // low-rate/heartbeat ticks (e.g. 1-4 pkts per 3s) never discard real loss samples.
             let inst_loss = if d_sent >= 10 {
+                g.prev_sent_pkts = s.path.sent_packets;
+                g.prev_lost_pkts = s.path.lost_packets;
                 let l = (d_lost as f64 / d_sent as f64).clamp(0.0, 1.0);
                 g.ewma_loss = 0.70 * g.ewma_loss + 0.30 * l;
+                if g.high_loss_strikes > 0 {
+                    if g.ewma_loss <= MAX_OPEN_LOSS_RATE && l <= MAX_OPEN_LOSS_RATE {
+                        g.clean_pkts_since_strike =
+                            g.clean_pkts_since_strike.saturating_add(d_sent);
+                        if g.clean_pkts_since_strike >= HIGH_LOSS_CLEAN_RESET_PKTS {
+                            g.high_loss_strikes = 0;
+                            g.clean_pkts_since_strike = 0;
+                            g.cooldown_until = None;
+                        }
+                    } else if l > MAX_KEEP_LOSS_RATE {
+                        g.clean_pkts_since_strike = 0;
+                    }
+                }
                 l
             } else {
-                if dt >= 2.0 {
+                if dt >= 2.0 && d_lost == 0 {
                     g.ewma_loss = decay_idle_loss(g.ewma_loss, dt);
+                    if g.high_loss_strikes > 0
+                        && g.last_high_loss_at.map_or(false, |t| {
+                            now.duration_since(t)
+                                >= Duration::from_secs(HIGH_LOSS_STRIKE_RESET_SECS)
+                        })
+                    {
+                        g.high_loss_strikes = 0;
+                        g.clean_pkts_since_strike = 0;
+                        g.cooldown_until = None;
+                    }
                 }
                 g.ewma_loss
             };
@@ -810,9 +892,13 @@ impl GroupRegistry {
             .count()
     }
 
-    pub fn register(&self, group_id: [u8; GROUP_ID_LEN], conn: Connection) -> Arc<ServerPathStats> {
+    pub fn register_with_stats(
+        &self,
+        group_id: [u8; GROUP_ID_LEN],
+        conn: Connection,
+        stats: Arc<ServerPathStats>,
+    ) -> Arc<ServerPathStats> {
         let stable_id = conn.stable_id();
-        let stats = Arc::new(ServerPathStats::new(&conn));
         let peer = GroupPeer {
             stable_id,
             conn,
@@ -1009,6 +1095,9 @@ pub async fn relay_bidi_mp_server(
                                         continue;
                                     }
                                     let ss = sib.stats.snapshot(&sib.conn);
+                                    if sib.stats.in_high_loss_cooldown() {
+                                        continue;
+                                    }
                                     if ss.loss_rate <= MAX_OPEN_LOSS_RATE {
                                         fastest_rtt = fastest_rtt.min(ss.rtt_ms);
                                         cand_snaps.push((sib, ss));
@@ -1109,7 +1198,7 @@ pub async fn relay_bidi_mp_server(
                         while i < secs.len() {
                             let ss = sec_snaps[i];
                             let conn_closed = secs[i].peer.conn.close_reason().is_some();
-                            let loss_bad = ss.loss_rate > MAX_KEEP_LOSS_RATE;
+                            let loss_bad = should_evict_secondary_for_loss(ps.loss_rate, ss.loss_rate);
                             let rtt_bad = ss.rtt_ms > fastest_rtt + close_diff;
 
                             let loss_drop = if loss_bad {
@@ -1143,15 +1232,21 @@ pub async fn relay_bidi_mp_server(
                                 };
                                 let old = secs.swap_remove(i);
                                 sec_snaps.swap_remove(i);
+                                let cd_note = if reason == "high_loss" {
+                                    format!(" cd={}s", old.peer.stats.record_high_loss_eviction())
+                                } else {
+                                    String::new()
+                                };
                                 eprintln!(
-                                    "INFO mp-stripe dropped secondary (uid={} reason={} lanes={}/{} p_rtt={:.0}ms s_rtt={:.0}ms loss={:.1}%)",
+                                    "INFO mp-stripe dropped secondary (uid={} reason={} lanes={}/{} p_rtt={:.0}ms s_rtt={:.0}ms loss={:.1}%{})",
                                     uid,
                                     reason,
                                     secs.len() + 1,
                                     group_lanes,
                                     ps.rtt_ms,
                                     ss.rtt_ms,
-                                    ss.loss_rate * 100.0
+                                    ss.loss_rate * 100.0,
+                                    cd_note
                                 );
                                 drop(old.tx);
                                 tokio::spawn(async move {
@@ -1452,5 +1547,22 @@ mod tests {
 
         // Long idle (e.g. 10 minutes) resets cleanly to 0.0
         assert_eq!(decay_idle_loss(0.12, 600.0), 0.0);
+    }
+
+    #[test]
+    fn high_loss_backoff_scales_and_relative_eviction_keeps_cleaner_secondary() {
+        assert_eq!(high_loss_cooldown_secs(0), 0);
+        assert_eq!(high_loss_cooldown_secs(1), 10);
+        assert_eq!(high_loss_cooldown_secs(2), 30);
+        assert_eq!(high_loss_cooldown_secs(3), 60);
+        assert_eq!(high_loss_cooldown_secs(4), 120);
+        assert_eq!(high_loss_cooldown_secs(8), 120);
+
+        // Clean primary (0.5%) + lossy secondary (9%) -> evict secondary
+        assert!(should_evict_secondary_for_loss(0.005, 0.09));
+        // Lossy primary (20%) + cleaner secondary (9%) -> keep secondary so traffic avoids primary
+        assert!(!should_evict_secondary_for_loss(0.20, 0.09));
+        // Severe secondary loss (>15%) -> evict regardless to prevent reorder stalls
+        assert!(should_evict_secondary_for_loss(0.20, 0.18));
     }
 }

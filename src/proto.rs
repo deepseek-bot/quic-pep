@@ -16,6 +16,38 @@ pub const CTRL_MAGIC: [u8; 4] = [0x50, 0x45, 0x50, 0x01];
 pub const CTRL_AUTH_OK: u8 = 0x00;
 pub const CTRL_PING: u8 = 0x01;
 pub const CTRL_PONG: u8 = 0x02;
+pub const CTRL_PONG_STATS: u8 = 0x04;
+/// Capability flag in bit 63 of `CTRL_PING` sequence number requesting `CTRL_PONG_STATS`.
+/// Legacy servers echo the 8-byte seq verbatim under `CTRL_PONG`, keeping full
+/// forward and backward wire compatibility with zero extra handshake RTT.
+pub const PING_FLAG_WANT_STATS: u64 = 1u64 << 63;
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PeerDownlinkStats {
+    pub loss_rate: f64,
+    #[allow(dead_code)]
+    pub tx_mbps: f64,
+}
+
+pub fn encode_pong_stats(seq: u64, loss_rate: f64, tx_mbps: f64) -> [u8; 13] {
+    let mut out = [0u8; 13];
+    out[0] = CTRL_PONG_STATS;
+    out[1..9].copy_from_slice(&seq.to_be_bytes());
+    let loss_bps = (loss_rate.clamp(0.0, 1.0) * 10_000.0).round() as u16;
+    let rate_x10 = (tx_mbps.clamp(0.0, 6553.5) * 10.0).round() as u16;
+    out[9..11].copy_from_slice(&loss_bps.to_be_bytes());
+    out[11..13].copy_from_slice(&rate_x10.to_be_bytes());
+    out
+}
+
+pub fn decode_pong_stats_payload(payload: &[u8; 4]) -> PeerDownlinkStats {
+    let loss_bps = u16::from_be_bytes([payload[0], payload[1]]);
+    let rate_x10 = u16::from_be_bytes([payload[2], payload[3]]);
+    PeerDownlinkStats {
+        loss_rate: (loss_bps as f64 / 10_000.0).clamp(0.0, 1.0),
+        tx_mbps: rate_x10 as f64 / 10.0,
+    }
+}
 
 pub const STREAM_TCP_V4: u8 = 0x14;
 pub const STREAM_TCP_V6: u8 = 0x16;
@@ -414,4 +446,26 @@ pub fn v6_in_prefix(addr: Ipv6Addr, net: u128, prefix_len: u8) -> bool {
     }
     let mask = u128::MAX << (128 - prefix_len as u32);
     (u128::from(addr) & mask) == (net & mask)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pong_stats_roundtrip_clamps_and_preserves_seq() {
+        let seq = 42u64 | PING_FLAG_WANT_STATS;
+        let pkt = encode_pong_stats(seq, 0.1357, 148.6);
+        assert_eq!(pkt[0], CTRL_PONG_STATS);
+        assert_eq!(u64::from_be_bytes(pkt[1..9].try_into().unwrap()), seq);
+        let payload: [u8; 4] = pkt[9..13].try_into().unwrap();
+        let dec = decode_pong_stats_payload(&payload);
+        assert!((dec.loss_rate - 0.1357).abs() < 1e-4);
+        assert!((dec.tx_mbps - 148.6).abs() < 0.11);
+
+        let clamped = encode_pong_stats(1, 1.5, -5.0);
+        let c_dec = decode_pong_stats_payload(&clamped[9..13].try_into().unwrap());
+        assert!((c_dec.loss_rate - 1.0).abs() < 1e-6);
+        assert_eq!(c_dec.tx_mbps, 0.0);
+    }
 }
