@@ -1,14 +1,352 @@
+--- a/src/congestion/bbr/min_max.rs
++++ b/src/congestion/bbr/min_max.rs
+@@ -35,6 +35,13 @@
+ }
+ 
+ impl MinMax {
++    pub(super) fn with_window(window: u64) -> Self {
++        Self {
++            window,
++            samples: [Default::default(); 3],
++        }
++    }
++
+     pub(super) fn get(&self) -> u64 {
+         self.samples[0].value
+     }
+--- a/src/congestion/bbr/bw_estimation.rs
++++ b/src/congestion/bbr/bw_estimation.rs
+@@ -3,76 +3,124 @@
+ use super::min_max::MinMax;
+ use crate::{Duration, Instant};
+ 
+-#[derive(Clone, Debug, Default)]
++#[derive(Clone, Debug)]
+ pub(crate) struct BandwidthEstimation {
+     total_acked: u64,
+-    prev_total_acked: u64,
+-    acked_time: Option<Instant>,
+-    prev_acked_time: Option<Instant>,
+-    total_sent: u64,
+-    prev_total_sent: u64,
+-    sent_time: Option<Instant>,
+-    prev_sent_time: Option<Instant>,
++    acked_at_last_window: u64,
++    window_start_acked: u64,
++    window_start_time: Option<Instant>,
++    window_first_sent: Option<Instant>,
++    window_last_sent: Option<Instant>,
++    last_ack_time: Option<Instant>,
++    last_min_rtt: Duration,
+     max_filter: MinMax,
+-    acked_at_last_window: u64,
++}
++
++impl Default for BandwidthEstimation {
++    fn default() -> Self {
++        Self {
++            total_acked: 0,
++            acked_at_last_window: 0,
++            window_start_acked: 0,
++            window_start_time: None,
++            window_first_sent: None,
++            window_last_sent: None,
++            last_ack_time: None,
++            last_min_rtt: Duration::ZERO,
++            // 7-round window matches the 5-round ProbeBw cycle (+2 rounds slack) so
++            // steady links keep their peak while throttled/step-down links adapt downward cleanly.
++            max_filter: MinMax::with_window(7),
++        }
++    }
+ }
+ 
+ impl BandwidthEstimation {
+-    pub(crate) fn on_sent(&mut self, now: Instant, bytes: u64) {
+-        self.prev_total_sent = self.total_sent;
+-        self.total_sent += bytes;
+-        self.prev_sent_time = self.sent_time;
+-        self.sent_time = Some(now);
+-    }
++    pub(crate) fn on_sent(&mut self, _now: Instant, _bytes: u64) {}
+ 
+     pub(crate) fn on_ack(
+         &mut self,
+         now: Instant,
+-        _sent: Instant,
++        sent: Instant,
+         bytes: u64,
+-        round: u64,
+-        app_limited: bool,
++        _round: u64,
++        _app_limited: bool,
+     ) {
+-        self.prev_total_acked = self.total_acked;
++        let idle_thresh = (self.last_min_rtt * 2).max(Duration::from_millis(500));
++        let is_idle_gap = self
++            .last_ack_time
++            .map_or(true, |prev| now.saturating_duration_since(prev) > idle_thresh);
++        if is_idle_gap || self.window_start_time.is_none() {
++            self.window_start_time = Some(now);
++            self.window_start_acked = self.total_acked;
++            self.window_first_sent = Some(sent);
++            self.window_last_sent = Some(sent);
++        } else {
++            self.window_first_sent = Some(
++                self.window_first_sent
++                    .map_or(sent, |first| first.min(sent)),
++            );
++            self.window_last_sent = Some(
++                self.window_last_sent
++                    .map_or(sent, |last| last.max(sent)),
++            );
++        }
+         self.total_acked += bytes;
+-        self.prev_acked_time = self.acked_time;
+-        self.acked_time = Some(now);
+-
+-        let prev_sent_time = match self.prev_sent_time {
+-            Some(prev_sent_time) => prev_sent_time,
+-            None => return,
+-        };
+-
+-        let send_rate = match self.sent_time {
+-            Some(sent_time) if sent_time > prev_sent_time => Self::bw_from_delta(
+-                self.total_sent - self.prev_total_sent,
+-                sent_time - prev_sent_time,
+-            )
+-            .unwrap_or(0),
+-            _ => u64::MAX, // will take the min of send and ack, so this is just a skip
+-        };
+-
+-        let ack_rate = match self.prev_acked_time {
+-            Some(prev_acked_time) => Self::bw_from_delta(
+-                self.total_acked - self.prev_total_acked,
+-                now - prev_acked_time,
+-            )
+-            .unwrap_or(0),
+-            None => 0,
+-        };
+-
+-        let bandwidth = send_rate.min(ack_rate);
+-        if !app_limited && self.max_filter.get() < bandwidth {
+-            self.max_filter.update_max(round, bandwidth);
+-        }
++        self.last_ack_time = Some(now);
+     }
+ 
+     pub(crate) fn bytes_acked_this_window(&self) -> u64 {
+         self.total_acked - self.acked_at_last_window
+     }
+ 
+-    pub(crate) fn end_acks(&mut self, _current_round: u64, _app_limited: bool) {
++    pub(crate) fn end_acks(
++        &mut self,
++        now: Instant,
++        current_round: u64,
++        app_limited: bool,
++        min_rtt: Duration,
++    ) {
+         self.acked_at_last_window = self.total_acked;
++        if !min_rtt.is_zero() {
++            self.last_min_rtt = min_rtt;
++        }
++        let Some(win_start) = self.window_start_time else {
++            return;
++        };
++        let ack_dt = now.saturating_duration_since(win_start);
++        let send_dt = match (self.window_first_sent, self.window_last_sent) {
++            (Some(first), Some(last)) => last.saturating_duration_since(first),
++            _ => Duration::ZERO,
++        };
++        let interval = ack_dt.max(send_dt);
++        let delivered = self.total_acked.saturating_sub(self.window_start_acked);
++        if delivered == 0 {
++            return;
++        }
++
++        let target_win = if !min_rtt.is_zero() {
++            (min_rtt / 2).clamp(Duration::from_millis(20), Duration::from_millis(150))
++        } else {
++            Duration::from_millis(40)
++        };
++        let bootstrap = self.max_filter.get() == 0
++            && delivered >= 32 * 1024
++            && interval >= Duration::from_millis(5);
++        if ack_dt < target_win && !bootstrap {
++            return;
++        }
++
++        if let Some(bandwidth) = Self::bw_from_delta(delivered, interval) {
++            // Standard BBR rule: when actively saturated (not app-limited and >=32 KiB
++            // delivered in this window), ALWAYS feed samples into MinMax so max_bandwidth
++            // adapts downward when ISP QoS/bottlenecks drop; otherwise still accept higher peaks.
++            if (!app_limited && delivered >= 32 * 1024) || bandwidth > self.max_filter.get() {
++                self.max_filter.update_max(current_round, bandwidth);
++            }
++        }
++        self.window_start_time = Some(now);
++        self.window_start_acked = self.total_acked;
++        self.window_first_sent = None;
++        self.window_last_sent = None;
+     }
+ 
+     pub(crate) fn get_estimate(&self) -> u64 {
+@@ -84,8 +132,8 @@
+         if window_duration_ns == 0 {
+             return None;
+         }
+-        let b_ns = bytes * 1_000_000_000;
+-        let bytes_per_second = b_ns / (window_duration_ns as u64);
++        let b_ns = (bytes as u128) * 1_000_000_000u128;
++        let bytes_per_second = (b_ns / window_duration_ns) as u64;
+         Some(bytes_per_second)
+     }
+ }
 --- a/src/congestion/bbr/mod.rs
 +++ b/src/congestion/bbr/mod.rs
-@@ -445,7 +445,21 @@
-         self.update_recovery_state(is_round_start);
+@@ -56,6 +56,8 @@
+     round_count: u64,
+     bw_at_last_round: u64,
+     round_wo_bw_gain: u64,
++    round_acked_bytes: u64,
++    round_lost_bytes: u64,
+     ack_aggregation: AckAggregationState,
+     random_number_generator: Pcg32,
+ }
+@@ -77,8 +79,8 @@
+             pacing_gain: K_DEFAULT_HIGH_GAIN,
+             high_gain: K_DEFAULT_HIGH_GAIN,
+             drain_gain: 1.0 / K_DEFAULT_HIGH_GAIN,
+-            cwnd_gain: K_DEFAULT_HIGH_GAIN,
+-            high_cwnd_gain: K_DEFAULT_HIGH_GAIN,
++            cwnd_gain: K_DERIVED_HIGH_CWNDGAIN,
++            high_cwnd_gain: K_DERIVED_HIGH_CWNDGAIN,
+             last_cycle_start: None,
+             current_cycle_offset: 0,
+             init_cwnd: initial_window,
+@@ -97,6 +99,8 @@
+             round_count: 0,
+             bw_at_last_round: 0,
+             round_wo_bw_gain: 0,
++            round_acked_bytes: 0,
++            round_lost_bytes: 0,
+             ack_aggregation: AckAggregationState::default(),
+             random_number_generator: Pcg32::from_rng(&mut rand::rng()),
+         }
+@@ -110,7 +114,7 @@
+ 
+     fn enter_probe_bandwidth_mode(&mut self, now: Instant) {
+         self.mode = Mode::ProbeBw;
+-        self.cwnd_gain = K_DERIVED_HIGH_CWNDGAIN;
++        self.cwnd_gain = K_PROBE_BW_CWND_GAIN;
+         self.last_cycle_start = Some(now);
+         // Pick a random offset for the gain cycle out of {0, 2..7} range. 1 is
+         // excluded because in that case increased gain and decreased gain would not
+@@ -125,14 +129,16 @@
+         self.pacing_gain = K_PACING_GAIN[rand_index as usize];
+     }
+ 
+-    fn update_recovery_state(&mut self, is_round_start: bool) {
+-        // Exit recovery when there are no losses for a round.
+-        if self.loss_state.has_losses() {
++    fn update_recovery_state(&mut self, is_round_start: bool, high_loss: bool) {
++        // BBRv2-style 2% loss gate: ignore isolated random cellular packet losses (<2%)
++        // so single-packet drops do not permanently freeze ProbeBw in Conservation,
++        // while genuine congestion or shallow QoS overflow (>2%) still engages recovery.
++        if high_loss {
+             self.end_recovery_at_packet_number = self.max_sent_packet_number;
+         }
+         match self.recovery_state {
+-            // Enter conservation on the first loss.
+-            RecoveryState::NotInRecovery if self.loss_state.has_losses() => {
++            // Enter conservation on sustained/high loss.
++            RecoveryState::NotInRecovery if high_loss => {
+                 self.recovery_state = RecoveryState::Conservation;
+                 // This will cause the |recovery_window| to be set to the
+                 // correct value in CalculateRecoveryWindow().
+@@ -146,7 +152,7 @@
+                     self.recovery_state = RecoveryState::Growth;
+                 }
+                 // Exit recovery if appropriate.
+-                if !self.loss_state.has_losses()
++                if !high_loss
+                     && self.max_acked_packet_number > self.end_recovery_at_packet_number
+                 {
+                     self.recovery_state = RecoveryState::NotInRecovery;
+@@ -156,19 +162,18 @@
+         }
+     }
+ 
+-    fn update_gain_cycle_phase(&mut self, now: Instant, in_flight: u64) {
++    fn update_gain_cycle_phase(&mut self, now: Instant, in_flight: u64, high_loss: bool) {
+         // In most cases, the cycle is advanced after an RTT passes.
+         let mut should_advance_gain_cycling = self
+             .last_cycle_start
+             .map(|last_cycle_start| now.duration_since(last_cycle_start) > self.min_rtt)
+             .unwrap_or(false);
+-        // If the pacing gain is above 1.0, the connection is trying to probe the
+-        // bandwidth by increasing the number of bytes in flight to at least
+-        // pacing_gain * BDP.  Make sure that it actually reaches the target, as
+-        // long as there are no losses suggesting that the buffers are not able to
+-        // hold that much.
+-        if self.pacing_gain > 1.0
+-            && !self.loss_state.has_losses()
++        // BBRv2-style shallow-buffer QoS guard: if probing upward (>1.0) triggers >2% loss,
++        // exit the 1.25x probe early into 0.75x drain instead of hammering the bottleneck queue.
++        if self.pacing_gain > 1.0 && high_loss {
++            should_advance_gain_cycling = true;
++        } else if self.pacing_gain > 1.0
++            && !high_loss
+             && self.prev_in_flight_count < self.get_target_cwnd(self.pacing_gain)
+         {
+             should_advance_gain_cycling = false;
+@@ -383,9 +388,7 @@
+         }
+ 
+         self.round_wo_bw_gain += 1;
+-        if self.round_wo_bw_gain >= K_ROUND_TRIPS_WITHOUT_GROWTH_BEFORE_EXITING_STARTUP as u64
+-            || (self.recovery_state.in_recovery())
+-        {
++        if self.round_wo_bw_gain >= K_ROUND_TRIPS_WITHOUT_GROWTH_BEFORE_EXITING_STARTUP as u64 {
+             self.is_at_full_bandwidth = true;
+         }
+     }
+@@ -427,7 +430,8 @@
+             self.round_count,
+             self.max_bandwidth.get_estimate(),
+         );
+-        self.max_bandwidth.end_acks(self.round_count, app_limited);
++        self.max_bandwidth
++            .end_acks(now, self.round_count, app_limited, self.min_rtt);
+         if let Some(largest_acked_packet) = largest_packet_num_acked {
+             self.max_acked_packet_number = largest_acked_packet;
+         }
+@@ -439,13 +443,36 @@
+             if is_round_start {
+                 self.current_round_trip_end_packet_number = self.max_sent_packet_number;
+                 self.round_count += 1;
++                self.round_acked_bytes = 0;
++                self.round_lost_bytes = 0;
+             }
+         }
+-
+-        self.update_recovery_state(is_round_start);
++        self.round_acked_bytes = self.round_acked_bytes.saturating_add(bytes_acked);
++        self.round_lost_bytes = self
++            .round_lost_bytes
++            .saturating_add(self.loss_state.lost_bytes);
++        let high_loss = self.loss_state.has_losses()
++            && self.round_lost_bytes.saturating_mul(50)
++                > self.round_acked_bytes.max(self.current_mtu * 10);
++
++        self.update_recovery_state(is_round_start, high_loss);
  
          if self.mode == Mode::ProbeBw {
 -            self.update_gain_cycle_phase(now, in_flight);
-+            // Wakeup fast-probe: when leaving idle into active demand with no loss,
++            // Wakeup fast-probe: when leaving idle into active demand with no high loss,
 +            // jump straight to the 1.25x probe phase instead of waiting out cruise RTTs.
 +            if !app_limited
-+                && !self.loss_state.has_losses()
++                && !high_loss
 +                && !self.recovery_state.in_recovery()
 +                && self.prev_in_flight_count < self.min_cwnd
 +                && in_flight >= self.min_cwnd
@@ -18,14 +356,18 @@
 +                self.pacing_gain = K_PACING_GAIN[0];
 +                self.last_cycle_start = Some(now);
 +            } else {
-+                self.update_gain_cycle_phase(now, in_flight);
++                self.update_gain_cycle_phase(now, in_flight, high_loss);
 +            }
          }
  
          if is_round_start && !self.is_at_full_bandwidth {
-@@ -639,7 +653,7 @@
+@@ -638,8 +665,11 @@
+ const K_DEFAULT_HIGH_GAIN: f32 = 2.885;
  // The newly derived CWND gain for STARTUP, 2.
  const K_DERIVED_HIGH_CWNDGAIN: f32 = 2.0;
++// Leaner steady-state ProbeBw CWND gain (1.6x vs 2.0x) to reduce standing queue bloat
++// and shallow-QoS buffer overflows while retaining full 1.25x probe headroom.
++const K_PROBE_BW_CWND_GAIN: f32 = 1.6;
  // The cycle of gains used during the ProbeBw stage.
 -const K_PACING_GAIN: [f32; 8] = [1.25, 0.75, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0];
 +const K_PACING_GAIN: [f32; 5] = [1.25, 0.75, 1.0, 1.0, 1.0];
