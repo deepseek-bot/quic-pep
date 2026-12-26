@@ -55,7 +55,7 @@
      }
 --- a/src/congestion/bbr/bw_estimation.rs
 +++ b/src/congestion/bbr/bw_estimation.rs
-@@ -3,76 +3,162 @@
+@@ -3,76 +3,166 @@
  use super::min_max::MinMax;
  use crate::{Duration, Instant};
  
@@ -132,10 +132,9 @@
 +            self.window_first_sent = Some(sent);
 +            self.window_last_sent = Some(sent);
 +        } else {
-+            self.window_first_sent = Some(
-+                self.window_first_sent
-+                    .map_or(sent, |first| first.min(sent)),
-+            );
++            // Never drag window_first_sent backward with .min(sent): a single late
++            // reordered/retransmitted packet from 1 RTT earlier would inflate send_dt
++            // by 3-4x and crush measured bandwidth during 5-15% random link loss.
 +            self.window_last_sent = Some(
 +                self.window_last_sent
 +                    .map_or(sent, |last| last.max(sent)),
@@ -184,8 +183,9 @@
 +        &mut self,
 +        now: Instant,
 +        current_round: u64,
-+        app_limited: bool,
++        _app_limited: bool,
 +        is_draining: bool,
++        policer_loss: bool,
 +        min_rtt: Duration,
 +        srtt: Duration,
 +    ) {
@@ -197,10 +197,13 @@
 +            return;
 +        };
 +        let ack_dt = now.saturating_duration_since(win_start);
-+        let send_dt = match (self.window_first_sent, self.window_last_sent) {
++        let raw_send_dt = match (self.window_first_sent, self.window_last_sent) {
 +            (Some(first), Some(last)) => last.saturating_duration_since(first),
 +            _ => Duration::ZERO,
 +        };
++        // Bound send_dt <= 2*ack_dt so even if the first ACK of a window is a late
++        // reordered packet from an earlier RTT, it cannot collapse the bandwidth sample.
++        let send_dt = raw_send_dt.min(ack_dt.saturating_mul(2));
 +        let interval = ack_dt.max(send_dt);
 +        let delivered = self.total_acked.saturating_sub(self.window_start_acked);
 +        if delivered == 0 {
@@ -251,13 +254,14 @@
 +                self.high_bloat_low_bw_strikes = 0;
 +            }
 +
-+            let queue_saturated = !min_rtt.is_zero() && srtt > min_rtt + (min_rtt / 4);
-+            // Do not let intentional 0.75x Drain pacing overwrite max_filter downward
-+            // unless there is actual standing queue saturation (prevents 0.75^k ratchet
-+            // under sustained random loss while preserving full step-down adaptation).
-+            if (((!app_limited && !is_draining) || queue_saturated) && delivered >= 32 * 1024)
-+                || bandwidth > cur_max
-+            {
++            // Only decay max_filter downward when the network actually signals congestion
++            // (standing queue inflation >20% or severe >25% policer loss): on an empty-queue
++            // link with 5-15% random ISP/cellular loss, delivered = (1-loss)*pacing_rate,
++            // so unconditional downward updates mathematically guarantee a (1-loss)^k death spiral.
++            let queue_inflated = !min_rtt.is_zero() && srtt > min_rtt + (min_rtt / 5);
++            let allow_downward = (!is_draining && (queue_inflated || policer_loss))
++                && delivered >= 32 * 1024;
++            if bandwidth > cur_max || allow_downward {
 +                self.max_filter.update_max(current_round, bandwidth);
 +            }
 +        }
@@ -268,7 +272,7 @@
      }
  
      pub(crate) fn get_estimate(&self) -> u64 {
-@@ -84,8 +170,8 @@
+@@ -84,8 +174,8 @@
          if window_duration_ns == 0 {
              return None;
          }
@@ -508,23 +512,27 @@
          if self.is_min_rtt_expired(now, app_limited) || self.min_rtt > rtt.min() {
              self.min_rtt = rtt.min();
          }
-@@ -427,7 +458,14 @@
+@@ -427,7 +458,18 @@
              self.round_count,
              self.max_bandwidth.get_estimate(),
          );
 -        self.max_bandwidth.end_acks(self.round_count, app_limited);
++        let policer_loss = self.loss_state.has_losses()
++            && self.round_lost_bytes.saturating_mul(4)
++                > self.round_acked_bytes.max(self.current_mtu * 10);
 +        self.max_bandwidth.end_acks(
 +            now,
 +            self.round_count,
 +            app_limited,
 +            self.pacing_gain < 1.0,
++            policer_loss,
 +            self.min_rtt,
 +            self.last_rtt,
 +        );
          if let Some(largest_acked_packet) = largest_packet_num_acked {
              self.max_acked_packet_number = largest_acked_packet;
          }
-@@ -439,13 +477,44 @@
+@@ -439,13 +481,44 @@
              if is_round_start {
                  self.current_round_trip_end_packet_number = self.max_sent_packet_number;
                  self.round_count += 1;
@@ -572,7 +580,7 @@
          }
  
          if is_round_start && !self.is_at_full_bandwidth {
-@@ -489,6 +558,14 @@
+@@ -489,6 +562,14 @@
              return self.cwnd.min(self.recovery_window);
          }
          self.cwnd
@@ -587,7 +595,7 @@
      }
  
      fn metrics(&self) -> ControllerMetrics {
-@@ -636,10 +713,14 @@
+@@ -636,10 +717,14 @@
  
  // The gain used for the STARTUP, equal to 2/ln(2).
  const K_DEFAULT_HIGH_GAIN: f32 = 2.885;
