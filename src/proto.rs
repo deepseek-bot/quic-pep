@@ -110,7 +110,7 @@ pub fn build_transport_config() -> Arc<TransportConfig> {
 /// dynamic delay-based `UplinkLimiter`), while 24 MiB / 8 MiB receive windows per lane sustain
 /// 500+ Mbps per lane.
 pub fn build_client_transport_config() -> Arc<TransportConfig> {
-    build_transport_config_inner(1372, 256 * 1024, 2 * 1024 * 1024, 24 * 1024 * 1024)
+    build_transport_config_inner(1372, 256 * 1024, 2 * 1024 * 1024, 32 * 1024 * 1024)
 }
 
 /// Asymmetric IPv4 (IPv6-Up + 16B PEPA header, IPv4-Down) client transport config:
@@ -118,7 +118,7 @@ pub fn build_client_transport_config() -> Arc<TransportConfig> {
 /// upper_bound=1372 (hits exact 1400B 5G IPv4 PMTU on downstream with zero overhead;
 /// IPv6 upstream = 1372 + 16 + 48 = 1436 <= 1440 5G IPv6 MTU).
 pub fn build_asym_transport_config() -> Arc<TransportConfig> {
-    build_transport_config_inner(1372, 256 * 1024, 2 * 1024 * 1024, 24 * 1024 * 1024)
+    build_transport_config_inner(1372, 256 * 1024, 2 * 1024 * 1024, 32 * 1024 * 1024)
 }
 
 fn build_transport_config_inner(
@@ -131,10 +131,10 @@ fn build_transport_config_inner(
     let mut bbr = BbrConfig::default();
     bbr.initial_window(initial_window);
     cfg.congestion_controller_factory(Arc::new(bbr));
-    // With quinn-proto Assembler MAX_CHUNKS patched to 4096, an 8 MiB per-stream
-    // window per lane gives ~200+ Mbps per lane and 24-40 MiB aggregate window when
-    // striped across a multi-lane pool, while keeping loss gaps within 4096 chunks.
-    cfg.stream_receive_window(VarInt::from_u32(8 * 1024 * 1024));
+    // With quinn-proto Assembler MAX_CHUNKS patched to 4096 and true BBRv3 pacing,
+    // a 16 MiB per-stream window removes the ~207 Mbps single-stream BDP ceiling at
+    // 280-350ms RTT (and prevents loss-retransmit HoL stalls from hitting flow control).
+    cfg.stream_receive_window(VarInt::from_u32(16 * 1024 * 1024));
     cfg.receive_window(VarInt::from_u32(receive_window));
     cfg.send_window(send_window);
     cfg.max_concurrent_bidi_streams(VarInt::from_u32(1024));

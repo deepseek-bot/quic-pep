@@ -1,3 +1,42 @@
+--- a/src/congestion.rs
++++ b/src/congestion.rs
+@@ -65,6 +65,11 @@
+     /// Number of ack-eliciting bytes that may be in flight
+     fn window(&self) -> u64;
+ 
++    /// Optional explicit pacing rate in bytes/sec for rate-based controllers (e.g. BBRv3).
++    fn pacing_rate(&self) -> Option<u64> {
++        None
++    }
++
+     /// Retrieve implementation-specific metrics used to populate `qlog` traces when they are enabled
+     fn metrics(&self) -> ControllerMetrics {
+         ControllerMetrics {
+--- a/src/connection/mod.rs
++++ b/src/connection/mod.rs
+@@ -624,11 +624,21 @@
+ 
+                     // Check whether the next datagram is blocked by pacing
+                     let smoothed_rtt = self.path.rtt.get();
++                    // Pacer refills at 1.25 * window / smoothed_rtt; when a rate-based
++                    // controller (BBRv3) provides pacing_rate (bytes/s), convert to an
++                    // equivalent pacer window so transmit pacing obeys pacing_rate directly.
++                    let pacer_window = match self.path.congestion.pacing_rate() {
++                        Some(bps) if bps > 0 && !smoothed_rtt.is_zero() => {
++                            let w = (bps as u128 * smoothed_rtt.as_nanos()) / 1_250_000_000;
++                            w.clamp(self.path.current_mtu() as u128 * 4, u32::MAX as u128) as u64
++                        }
++                        _ => self.path.congestion.window(),
++                    };
+                     if let Some(delay) = self.path.pacing.delay(
+                         smoothed_rtt,
+                         bytes_to_send,
+                         self.path.current_mtu(),
+-                        self.path.congestion.window(),
++                        pacer_window,
+                         now,
+                     ) {
+                         self.timers.set(Timer::Pacing, delay);
 --- a/src/congestion/bbr/min_max.rs
 +++ b/src/congestion/bbr/min_max.rs
 @@ -35,6 +35,13 @@
@@ -210,57 +249,60 @@
  }
 --- a/src/congestion/bbr/mod.rs
 +++ b/src/congestion/bbr/mod.rs
-@@ -56,6 +56,9 @@
+@@ -56,6 +56,11 @@
      round_count: u64,
      bw_at_last_round: u64,
      round_wo_bw_gain: u64,
 +    round_acked_bytes: u64,
 +    round_lost_bytes: u64,
 +    last_rtt: Duration,
++    probe_up_bw: u64,
++    probe_up_rounds: u8,
      ack_aggregation: AckAggregationState,
      random_number_generator: Pcg32,
  }
-@@ -77,8 +80,8 @@
+@@ -76,9 +81,9 @@
+             is_at_full_bandwidth: false,
              pacing_gain: K_DEFAULT_HIGH_GAIN,
              high_gain: K_DEFAULT_HIGH_GAIN,
-             drain_gain: 1.0 / K_DEFAULT_HIGH_GAIN,
+-            drain_gain: 1.0 / K_DEFAULT_HIGH_GAIN,
 -            cwnd_gain: K_DEFAULT_HIGH_GAIN,
 -            high_cwnd_gain: K_DEFAULT_HIGH_GAIN,
++            drain_gain: K_BBRV3_DRAIN_GAIN,
 +            cwnd_gain: K_DERIVED_HIGH_CWNDGAIN,
 +            high_cwnd_gain: K_DERIVED_HIGH_CWNDGAIN,
              last_cycle_start: None,
              current_cycle_offset: 0,
              init_cwnd: initial_window,
-@@ -97,6 +100,9 @@
+@@ -97,6 +102,11 @@
              round_count: 0,
              bw_at_last_round: 0,
              round_wo_bw_gain: 0,
 +            round_acked_bytes: 0,
 +            round_lost_bytes: 0,
 +            last_rtt: Duration::ZERO,
++            probe_up_bw: 0,
++            probe_up_rounds: 0,
              ack_aggregation: AckAggregationState::default(),
              random_number_generator: Pcg32::from_rng(&mut rand::rng()),
          }
-@@ -110,7 +116,7 @@
- 
-     fn enter_probe_bandwidth_mode(&mut self, now: Instant) {
-         self.mode = Mode::ProbeBw;
--        self.cwnd_gain = K_DERIVED_HIGH_CWNDGAIN;
-+        self.cwnd_gain = K_PROBE_BW_CRUISE_CWND_GAIN;
-         self.last_cycle_start = Some(now);
-         // Pick a random offset for the gain cycle out of {0, 2..7} range. 1 is
-         // excluded because in that case increased gain and decreased gain would not
-@@ -125,14 +131,16 @@
+@@ -123,16 +133,20 @@
+         }
+         self.current_cycle_offset = rand_index;
          self.pacing_gain = K_PACING_GAIN[rand_index as usize];
-     }
- 
+-    }
+-
 -    fn update_recovery_state(&mut self, is_round_start: bool) {
 -        // Exit recovery when there are no losses for a round.
 -        if self.loss_state.has_losses() {
++        self.probe_up_bw = self.max_bandwidth.get_estimate();
++        self.probe_up_rounds = 0;
++    }
++
 +    fn update_recovery_state(&mut self, is_round_start: bool, high_loss: bool) {
-+        // BBRv2-style 2% loss gate: ignore isolated random cellular packet losses (<2%)
-+        // so single-packet drops do not permanently freeze ProbeBw in Conservation,
-+        // while genuine congestion or shallow QoS overflow (>2%) still engages recovery.
++        // BBRv3 2% loss gate: ignore isolated random cellular packet drops (<2%)
++        // so micro-loss never chokes throughput in permanent Conservation, while
++        // genuine congestion or shallow QoS overflow (>2%) still engages recovery.
 +        if high_loss {
              self.end_recovery_at_packet_number = self.max_sent_packet_number;
          }
@@ -272,7 +314,7 @@
                  self.recovery_state = RecoveryState::Conservation;
                  // This will cause the |recovery_window| to be set to the
                  // correct value in CalculateRecoveryWindow().
-@@ -146,7 +154,7 @@
+@@ -146,7 +160,7 @@
                      self.recovery_state = RecoveryState::Growth;
                  }
                  // Exit recovery if appropriate.
@@ -281,14 +323,15 @@
                      && self.max_acked_packet_number > self.end_recovery_at_packet_number
                  {
                      self.recovery_state = RecoveryState::NotInRecovery;
-@@ -156,19 +164,18 @@
+@@ -156,29 +170,44 @@
          }
      }
  
 -    fn update_gain_cycle_phase(&mut self, now: Instant, in_flight: u64) {
+-        // In most cases, the cycle is advanced after an RTT passes.
+-        let mut should_advance_gain_cycling = self
 +    fn update_gain_cycle_phase(&mut self, now: Instant, in_flight: u64, high_loss: bool) {
-         // In most cases, the cycle is advanced after an RTT passes.
-         let mut should_advance_gain_cycling = self
++        let elapsed_one_rtt = self
              .last_cycle_start
              .map(|last_cycle_start| now.duration_since(last_cycle_start) > self.min_rtt)
              .unwrap_or(false);
@@ -299,16 +342,84 @@
 -        // hold that much.
 -        if self.pacing_gain > 1.0
 -            && !self.loss_state.has_losses()
-+        // BBRv2-style shallow-buffer QoS guard: if probing upward (>1.0) triggers >2% loss,
-+        // exit the 1.25x probe early into 0.75x drain instead of hammering the bottleneck queue.
++
++        // BBRv3 ProbeBw:UP exponential bandwidth ramp:
++        // If a 1-RTT upward probe cleanly expanded delivery rate (>=15% gain) with flat
++        // RTT (<16% queue) and <2% loss, stay in UP and escalate pacing_gain to 1.5x so
++        // bandwidth step-ups (e.g. 35M -> 250M) saturate in ~1-1.5s instead of 10s;
++        // otherwise transition straight to 0.75x drain.
++        if self.pacing_gain > 1.0 && elapsed_one_rtt && !high_loss {
++            let cur_bw = self.max_bandwidth.get_estimate();
++            let queue_flat = self.min_rtt.is_zero()
++                || self.last_rtt <= self.min_rtt + (self.min_rtt / 6);
++            if queue_flat
++                && self.probe_up_rounds < 8
++                && cur_bw >= self.probe_up_bw.saturating_mul(115) / 100
++            {
++                self.probe_up_bw = cur_bw;
++                self.probe_up_rounds += 1;
++                self.last_cycle_start = Some(now);
++                self.pacing_gain = K_BBRV3_FAST_UP_GAIN;
++                return;
++            }
++        }
++
++        let mut should_advance_gain_cycling = elapsed_one_rtt;
 +        if self.pacing_gain > 1.0 && high_loss {
++            // Immediate drain when upward probe encounters >2% congestion/QoS loss.
 +            should_advance_gain_cycling = true;
 +        } else if self.pacing_gain > 1.0
 +            && !high_loss
              && self.prev_in_flight_count < self.get_target_cwnd(self.pacing_gain)
          {
              should_advance_gain_cycling = false;
-@@ -324,10 +331,11 @@
+         }
+ 
+-        // If pacing gain is below 1.0, the connection is trying to drain the extra
+-        // queue which could have been incurred by probing prior to it.  If the
+-        // number of bytes in flight falls down to the estimated BDP value earlier,
+-        // conclude that the queue has been successfully drained and exit this cycle
+-        // early.
+         if self.pacing_gain < 1.0 && in_flight <= self.get_target_cwnd(1.0) {
+             should_advance_gain_cycling = true;
+         }
+@@ -186,8 +215,6 @@
+         if should_advance_gain_cycling {
+             self.current_cycle_offset = (self.current_cycle_offset + 1) % K_PACING_GAIN.len() as u8;
+             self.last_cycle_start = Some(now);
+-            // Stay in low gain mode until the target BDP is hit.  Low gain mode
+-            // will be exited immediately when the target BDP is achieved.
+             if DRAIN_TO_TARGET
+                 && self.pacing_gain < 1.0
+                 && (K_PACING_GAIN[self.current_cycle_offset as usize] - 1.0).abs() < f32::EPSILON
+@@ -196,6 +223,10 @@
+                 return;
+             }
+             self.pacing_gain = K_PACING_GAIN[self.current_cycle_offset as usize];
++            if self.current_cycle_offset == 0 {
++                self.probe_up_bw = self.max_bandwidth.get_estimate();
++                self.probe_up_rounds = 0;
++            }
+         }
+     }
+ 
+@@ -286,7 +317,14 @@
+         if bw == 0 {
+             return;
+         }
+-        let target_rate = (bw as f64 * self.pacing_gain as f64) as u64;
++        // BBRv3 1% cruise pacing margin: pace at 0.99x during 1.0x cruise so standing
++        // queues stay near zero while preserving full cwnd_gain=2.0 throughput headroom.
++        let margin = if self.is_at_full_bandwidth && (self.pacing_gain - 1.0).abs() < f32::EPSILON {
++            0.99
++        } else {
++            1.0
++        };
++        let target_rate = (bw as f64 * self.pacing_gain as f64 * margin) as u64;
+         if self.is_at_full_bandwidth {
+             self.pacing_rate = target_rate;
+             return;
+@@ -324,10 +362,10 @@
          // time.
          if self.is_at_full_bandwidth {
              self.cwnd = target_window.min(self.cwnd + bytes_acked);
@@ -318,13 +429,12 @@
 -            self.cwnd += bytes_acked;
 +        } else if (self.cwnd < target_window) || (self.acked_bytes < self.init_cwnd) {
 +            // Fix upstream quinn-proto typo (`self.cwnd_gain < target_window` was always true,
-+            // causing Startup cwnd to grow unboundedly to hundreds of MiB, exceeding peer
-+            // flow-control windows and permanently trapping BBR in app_limited Startup).
++            // causing Startup cwnd to explode past stream_receive_window into permanent Startup).
 +            self.cwnd = target_window.min(self.cwnd + bytes_acked).max(self.cwnd);
          }
  
          // Enforce the limits on the congestion window.
-@@ -370,7 +378,9 @@
+@@ -370,7 +408,9 @@
  
      /// <https://datatracker.ietf.org/doc/html/draft-cardwell-iccrg-bbr-congestion-control#section-4.3.2.2>
      fn check_if_full_bw_reached(&mut self, app_limited: bool) {
@@ -335,7 +445,7 @@
              return;
          }
          let target = (self.bw_at_last_round as f64 * K_STARTUP_GROWTH_TARGET as f64) as u64;
-@@ -383,9 +393,7 @@
+@@ -383,9 +423,7 @@
          }
  
          self.round_wo_bw_gain += 1;
@@ -346,7 +456,7 @@
              self.is_at_full_bandwidth = true;
          }
      }
-@@ -408,6 +416,7 @@
+@@ -408,6 +446,7 @@
          self.max_bandwidth
              .on_ack(now, sent, bytes, self.round_count, app_limited);
          self.acked_bytes += bytes;
@@ -354,7 +464,7 @@
          if self.is_min_rtt_expired(now, app_limited) || self.min_rtt > rtt.min() {
              self.min_rtt = rtt.min();
          }
-@@ -427,7 +436,13 @@
+@@ -427,7 +466,13 @@
              self.round_count,
              self.max_bandwidth.get_estimate(),
          );
@@ -369,7 +479,7 @@
          if let Some(largest_acked_packet) = largest_packet_num_acked {
              self.max_acked_packet_number = largest_acked_packet;
          }
-@@ -439,13 +454,46 @@
+@@ -439,13 +484,38 @@
              if is_round_start {
                  self.current_round_trip_end_packet_number = self.max_sent_packet_number;
                  self.round_count += 1;
@@ -403,32 +513,40 @@
 +                self.current_cycle_offset = 0;
 +                self.pacing_gain = K_PACING_GAIN[0];
 +                self.last_cycle_start = Some(now);
++                self.probe_up_bw = self.max_bandwidth.get_estimate();
++                self.probe_up_rounds = 0;
 +            } else {
 +                self.update_gain_cycle_phase(now, in_flight, high_loss);
 +            }
-+            // quinn-proto's Pacer derives rate from window/srtt (ignoring Bbr::pacing_rate),
-+            // so map ProbeBw phases onto cwnd_gain directly (1.5 probe / 1.0 drain / 1.25 cruise)
-+            // to actively drain standing queues and bound QoS bufferbloat.
-+            self.cwnd_gain = if self.pacing_gain > 1.0 {
-+                K_PROBE_BW_UP_CWND_GAIN
-+            } else if self.pacing_gain < 1.0 {
-+                K_PROBE_BW_DRAIN_CWND_GAIN
-+            } else {
-+                K_PROBE_BW_CRUISE_CWND_GAIN
-+            };
          }
  
          if is_round_start && !self.is_at_full_bandwidth {
-@@ -638,8 +686,14 @@
+@@ -489,6 +559,14 @@
+             return self.cwnd.min(self.recovery_window);
+         }
+         self.cwnd
++    }
++
++    fn pacing_rate(&self) -> Option<u64> {
++        if self.pacing_rate > 0 {
++            Some(self.pacing_rate)
++        } else {
++            None
++        }
+     }
+ 
+     fn metrics(&self) -> ControllerMetrics {
+@@ -636,10 +714,14 @@
+ 
+ // The gain used for the STARTUP, equal to 2/ln(2).
  const K_DEFAULT_HIGH_GAIN: f32 = 2.885;
- // The newly derived CWND gain for STARTUP, 2.
+-// The newly derived CWND gain for STARTUP, 2.
++// BBRv3 CWND gain (2.0 in Startup and ProbeBw) paired with true rate-based pacing.
  const K_DERIVED_HIGH_CWNDGAIN: f32 = 2.0;
-+// Phase-coupled ProbeBw CWND gains for quinn-proto's cwnd-driven pacer:
-+// probe up cleanly at 1.5x BDP, actually drain standing queues at 1.0x BDP,
-+// and cruise lean at 1.25x BDP to stay friendly to shallow ISP QoS queues.
-+const K_PROBE_BW_UP_CWND_GAIN: f32 = 1.5;
-+const K_PROBE_BW_DRAIN_CWND_GAIN: f32 = 1.0;
-+const K_PROBE_BW_CRUISE_CWND_GAIN: f32 = 1.25;
++// BBRv3 Drain pacing gain (0.75 avoids the harsh 0.35 post-Startup cliff).
++const K_BBRV3_DRAIN_GAIN: f32 = 0.75;
++// Escalated ProbeBw:UP gain when delivery rate grows cleanly with flat RTT and <2% loss.
++const K_BBRV3_FAST_UP_GAIN: f32 = 1.5;
  // The cycle of gains used during the ProbeBw stage.
 -const K_PACING_GAIN: [f32; 8] = [1.25, 0.75, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0];
 +const K_PACING_GAIN: [f32; 5] = [1.25, 0.75, 1.0, 1.0, 1.0];
