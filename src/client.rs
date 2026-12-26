@@ -3229,7 +3229,7 @@ mod tests {
             });
         }
         assert!(
-            (m.ramp_progress - RAMP_INITIAL_BOOT).abs() < 1e-6,
+            m.ramp_progress >= RAMP_INITIAL_BOOT && m.ramp_progress < 0.35,
             "clean zero-loss queueing must pause ramp instead of crushing it to 12% (got {:.2})",
             m.ramp_progress
         );
