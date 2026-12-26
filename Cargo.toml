@@ -8,9 +8,9 @@ anyhow = "1"
 bytes = "1"
 clap = { version = "4", features = ["derive"] }
 libc = "0.2"
-quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-ring", "log"] }
+quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-aws-lc-rs", "log"] }
 rand = "0.8"
-rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
 rustls-pemfile = "2"
 socket2 = { version = "0.5", features = ["all"] }
 tokio = { version = "1", features = ["rt-multi-thread", "net", "io-util", "time", "sync", "signal", "process", "macros"] }

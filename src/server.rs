@@ -104,7 +104,7 @@ fn load_certified_key(cert_path: &Path, key_path: &Path) -> Result<Arc<Certified
         .context("parse PEM private key")?
         .ok_or_else(|| anyhow!("no private key found in {}", key_path.display()))?;
 
-    let signing_key = rustls::crypto::ring::sign::any_supported_type(&priv_key)
+    let signing_key = rustls::crypto::aws_lc_rs::sign::any_supported_type(&priv_key)
         .map_err(|e| anyhow!("unsupported private key: {}", e))?;
     Ok(Arc::new(CertifiedKey::new(certs, signing_key)))
 }
