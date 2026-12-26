@@ -55,7 +55,7 @@
      }
 --- a/src/congestion/bbr/bw_estimation.rs
 +++ b/src/congestion/bbr/bw_estimation.rs
-@@ -3,76 +3,166 @@
+@@ -3,76 +3,170 @@
  use super::min_max::MinMax;
  use crate::{Duration, Instant};
  
@@ -185,6 +185,7 @@
 +        current_round: u64,
 +        _app_limited: bool,
 +        is_draining: bool,
++        high_loss: bool,
 +        policer_loss: bool,
 +        min_rtt: Duration,
 +        srtt: Duration,
@@ -233,11 +234,12 @@
 +                self.window_last_sent = None;
 +                return;
 +            }
-+            // Fast step-down convergence: if standing queue exceeds +50% of min_rtt AND
-+            // delivered bandwidth is <75% of stale max_filter for 3 consecutive ~140ms
-+            // windows (~0.45s), reset max_filter to the live bottleneck immediately so
-+            // 200M->60M ISP throttling drains within ~2s instead of waiting 7 bloated RTTs.
-+            let severe_bloat = !min_rtt.is_zero() && srtt > min_rtt + (min_rtt / 2);
++            // Fast step-down convergence: only on genuine clean-link bufferbloat
++            // (>100% RTT inflation AND <2% loss) with sustained <75% delivered rate
++            // so jittery 5-15% random-loss cellular links never false-reset max_filter.
++            let severe_bloat = !min_rtt.is_zero()
++                && srtt > min_rtt.saturating_mul(2)
++                && !high_loss;
 +            if severe_bloat && delivered >= 32 * 1024 && cur_max > 0 && bandwidth * 4 < cur_max * 3 {
 +                self.high_bloat_low_bw_strikes = self.high_bloat_low_bw_strikes.saturating_add(1);
 +                if self.high_bloat_low_bw_strikes >= 3 {
@@ -254,11 +256,13 @@
 +                self.high_bloat_low_bw_strikes = 0;
 +            }
 +
-+            // Only decay max_filter downward when the network actually signals congestion
-+            // (standing queue inflation >20% or severe >25% policer loss): on an empty-queue
-+            // link with 5-15% random ISP/cellular loss, delivered = (1-loss)*pacing_rate,
-+            // so unconditional downward updates mathematically guarantee a (1-loss)^k death spiral.
-+            let queue_inflated = !min_rtt.is_zero() && srtt > min_rtt + (min_rtt / 5);
++            // Only decay max_filter downward when standing queue clearly exceeds cellular
++            // jitter noise (+60% AND >=+150ms over min_rtt) or hard >25% policer loss.
++            // On an empty-queue 5-15% random-loss link with ±30-40ms jitter (where min_rtt
++            // sits 40ms below mean RTT), srtt stays below this threshold, completely
++            // eliminating the (1-loss)^k throughput death spiral.
++            let bloat_delta = (min_rtt.saturating_mul(3) / 5).max(Duration::from_millis(150));
++            let queue_inflated = !min_rtt.is_zero() && srtt > min_rtt + bloat_delta;
 +            let allow_downward = (!is_draining && (queue_inflated || policer_loss))
 +                && delivered >= 32 * 1024;
 +            if bandwidth > cur_max || allow_downward {
@@ -272,7 +276,7 @@
      }
  
      pub(crate) fn get_estimate(&self) -> u64 {
-@@ -84,8 +174,8 @@
+@@ -84,8 +178,8 @@
          if window_duration_ns == 0 {
              return None;
          }
@@ -512,27 +516,15 @@
          if self.is_min_rtt_expired(now, app_limited) || self.min_rtt > rtt.min() {
              self.min_rtt = rtt.min();
          }
-@@ -427,7 +458,18 @@
+@@ -427,7 +458,6 @@
              self.round_count,
              self.max_bandwidth.get_estimate(),
          );
 -        self.max_bandwidth.end_acks(self.round_count, app_limited);
-+        let policer_loss = self.loss_state.has_losses()
-+            && self.round_lost_bytes.saturating_mul(4)
-+                > self.round_acked_bytes.max(self.current_mtu * 10);
-+        self.max_bandwidth.end_acks(
-+            now,
-+            self.round_count,
-+            app_limited,
-+            self.pacing_gain < 1.0,
-+            policer_loss,
-+            self.min_rtt,
-+            self.last_rtt,
-+        );
          if let Some(largest_acked_packet) = largest_packet_num_acked {
              self.max_acked_packet_number = largest_acked_packet;
          }
-@@ -439,13 +481,44 @@
+@@ -439,13 +469,57 @@
              if is_round_start {
                  self.current_round_trip_end_packet_number = self.max_sent_packet_number;
                  self.round_count += 1;
@@ -549,11 +541,24 @@
 +        let high_loss = self.loss_state.has_losses()
 +            && self.round_lost_bytes.saturating_mul(50)
 +                > self.round_acked_bytes.max(self.current_mtu * 10);
-+        // Distinguish congestive/shallow-QoS overflow loss (RTT inflated >16% over min_rtt)
-+        // from non-congestive random cellular/ISP loss (flat RTT): backing off on non-congestive
-+        // 5-15% random loss causes a 0.75^k downward throughput death spiral without reducing loss.
-+        let queue_inflated = !self.min_rtt.is_zero()
-+            && self.last_rtt > self.min_rtt + (self.min_rtt / 6);
++        let policer_loss = self.loss_state.has_losses()
++            && self.round_lost_bytes.saturating_mul(4)
++                > self.round_acked_bytes.max(self.current_mtu * 10);
++
++        self.max_bandwidth.end_acks(
++            now,
++            self.round_count,
++            app_limited,
++            self.pacing_gain < 1.0,
++            high_loss,
++            policer_loss,
++            self.min_rtt,
++            self.last_rtt,
++        );
++        // Distinguish real congestive/shallow-QoS overflow loss (+60% AND >=+150ms RTT
++        // inflation over min_rtt) from empty-queue jittery 5-15% cellular/ISP random loss.
++        let bloat_delta = (self.min_rtt.saturating_mul(3) / 5).max(Duration::from_millis(150));
++        let queue_inflated = !self.min_rtt.is_zero() && self.last_rtt > self.min_rtt + bloat_delta;
 +        let congestive_loss = high_loss && queue_inflated;
 +
 +        self.update_recovery_state(is_round_start, congestive_loss);
@@ -580,7 +585,7 @@
          }
  
          if is_round_start && !self.is_at_full_bandwidth {
-@@ -489,6 +562,14 @@
+@@ -489,6 +563,14 @@
              return self.cwnd.min(self.recovery_window);
          }
          self.cwnd
@@ -595,7 +600,7 @@
      }
  
      fn metrics(&self) -> ControllerMetrics {
-@@ -636,10 +717,14 @@
+@@ -636,10 +718,14 @@
  
  // The gain used for the STARTUP, equal to 2/ln(2).
  const K_DEFAULT_HIGH_GAIN: f32 = 2.885;
