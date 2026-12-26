@@ -55,7 +55,7 @@
      }
 --- a/src/congestion/bbr/bw_estimation.rs
 +++ b/src/congestion/bbr/bw_estimation.rs
-@@ -3,76 +3,158 @@
+@@ -3,76 +3,162 @@
  use super::min_max::MinMax;
  use crate::{Duration, Instant};
  
@@ -185,6 +185,7 @@
 +        now: Instant,
 +        current_round: u64,
 +        app_limited: bool,
++        is_draining: bool,
 +        min_rtt: Duration,
 +        srtt: Duration,
 +    ) {
@@ -251,7 +252,10 @@
 +            }
 +
 +            let queue_saturated = !min_rtt.is_zero() && srtt > min_rtt + (min_rtt / 4);
-+            if ((!app_limited || queue_saturated) && delivered >= 32 * 1024)
++            // Do not let intentional 0.75x Drain pacing overwrite max_filter downward
++            // unless there is actual standing queue saturation (prevents 0.75^k ratchet
++            // under sustained random loss while preserving full step-down adaptation).
++            if (((!app_limited && !is_draining) || queue_saturated) && delivered >= 32 * 1024)
 +                || bandwidth > cur_max
 +            {
 +                self.max_filter.update_max(current_round, bandwidth);
@@ -264,7 +268,7 @@
      }
  
      pub(crate) fn get_estimate(&self) -> u64 {
-@@ -84,8 +166,8 @@
+@@ -84,8 +170,8 @@
          if window_duration_ns == 0 {
              return None;
          }
@@ -504,7 +508,7 @@
          if self.is_min_rtt_expired(now, app_limited) || self.min_rtt > rtt.min() {
              self.min_rtt = rtt.min();
          }
-@@ -427,7 +458,13 @@
+@@ -427,7 +458,14 @@
              self.round_count,
              self.max_bandwidth.get_estimate(),
          );
@@ -513,13 +517,14 @@
 +            now,
 +            self.round_count,
 +            app_limited,
++            self.pacing_gain < 1.0,
 +            self.min_rtt,
 +            self.last_rtt,
 +        );
          if let Some(largest_acked_packet) = largest_packet_num_acked {
              self.max_acked_packet_number = largest_acked_packet;
          }
-@@ -439,13 +476,38 @@
+@@ -439,13 +477,44 @@
              if is_round_start {
                  self.current_round_trip_end_packet_number = self.max_sent_packet_number;
                  self.round_count += 1;
@@ -536,15 +541,21 @@
 +        let high_loss = self.loss_state.has_losses()
 +            && self.round_lost_bytes.saturating_mul(50)
 +                > self.round_acked_bytes.max(self.current_mtu * 10);
++        // Distinguish congestive/shallow-QoS overflow loss (RTT inflated >16% over min_rtt)
++        // from non-congestive random cellular/ISP loss (flat RTT): backing off on non-congestive
++        // 5-15% random loss causes a 0.75^k downward throughput death spiral without reducing loss.
++        let queue_inflated = !self.min_rtt.is_zero()
++            && self.last_rtt > self.min_rtt + (self.min_rtt / 6);
++        let congestive_loss = high_loss && queue_inflated;
 +
-+        self.update_recovery_state(is_round_start, high_loss);
++        self.update_recovery_state(is_round_start, congestive_loss);
  
          if self.mode == Mode::ProbeBw {
 -            self.update_gain_cycle_phase(now, in_flight);
-+            // Wakeup fast-probe: when leaving idle into active demand with no high loss,
++            // Wakeup fast-probe: when leaving idle into active demand with no congestive loss,
 +            // jump straight to the 1.25x probe phase instead of waiting out cruise RTTs.
 +            if !app_limited
-+                && !high_loss
++                && !congestive_loss
 +                && !self.recovery_state.in_recovery()
 +                && self.prev_in_flight_count < self.min_cwnd
 +                && in_flight >= self.min_cwnd
@@ -556,12 +567,12 @@
 +                self.probe_up_bw = self.max_bandwidth.get_estimate();
 +                self.probe_up_rounds = 0;
 +            } else {
-+                self.update_gain_cycle_phase(now, in_flight, high_loss);
++                self.update_gain_cycle_phase(now, in_flight, congestive_loss);
 +            }
          }
  
          if is_round_start && !self.is_at_full_bandwidth {
-@@ -489,6 +551,14 @@
+@@ -489,6 +558,14 @@
              return self.cwnd.min(self.recovery_window);
          }
          self.cwnd
@@ -576,7 +587,7 @@
      }
  
      fn metrics(&self) -> ControllerMetrics {
-@@ -636,10 +706,14 @@
+@@ -636,10 +713,14 @@
  
  // The gain used for the STARTUP, equal to 2/ln(2).
  const K_DEFAULT_HIGH_GAIN: f32 = 2.885;
