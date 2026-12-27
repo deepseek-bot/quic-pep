@@ -52,7 +52,10 @@ jobs:
         with:
           cache-on-failure: true
 
-      - name: Run unit tests (release)
+      - name: Run quinn-proto unit tests (release)
+        run: cargo test --release --manifest-path patches/quinn-proto-0.11.19/Cargo.toml
+
+      - name: Run quic-pep unit tests (release)
         run: cargo test --release --target x86_64-unknown-linux-gnu
 
       - name: Build x86_64-unknown-linux-gnu

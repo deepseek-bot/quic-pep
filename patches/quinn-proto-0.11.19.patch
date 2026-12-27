@@ -28,7 +28,13 @@
          self.get() + cmp::max(4 * self.var, TIMER_GRANULARITY)
 --- a/src/connection/spaces.rs
 +++ b/src/connection/spaces.rs
-@@ -67,6 +67,23 @@
+@@ -1,5 +1,4 @@
+ use std::{
+-    cmp,
+     collections::{BTreeMap, VecDeque},
+     mem,
+     ops::{Bound, Index, IndexMut, Range},
+@@ -67,6 +66,23 @@
      pub(super) immediate_ack_pending: bool,
      /// Number of packets sent in the current key phase
      pub(super) sent_with_keys: u64,
@@ -52,7 +58,7 @@
  }
  
  impl PacketSpace {
-@@ -97,7 +114,84 @@
+@@ -97,7 +113,84 @@
              ping_pending: false,
              immediate_ack_pending: false,
              sent_with_keys: 0,
@@ -138,7 +144,7 @@
      }
  
      /// Queue data for a tail loss probe (or anti-amplification deadlock prevention) packet
-@@ -467,25 +561,25 @@
+@@ -467,25 +560,25 @@
  ///     ^        ^ ^
  /// window highest next
  /// ```
@@ -175,7 +181,7 @@
      }
  
      /// Highest packet number authenticated.
-@@ -497,25 +591,32 @@
+@@ -497,25 +590,32 @@
      ///
      /// Returns whether the packet might be a duplicate.
      pub(super) fn insert(&mut self, packet: u64) -> bool {
@@ -224,7 +230,7 @@
          } else {
              // Left of window
              true
-@@ -528,51 +629,29 @@
+@@ -528,51 +628,29 @@
      fn smallest_missing_in_interval(&self, lower_bound: u64, upper_bound: u64) -> Option<u64> {
          debug_assert!(lower_bound <= upper_bound);
          debug_assert!(upper_bound <= self.highest());
@@ -297,7 +303,7 @@
      }
  
      /// Returns true if there are any missing packets between the provided interval
-@@ -921,7 +1000,7 @@
+@@ -921,7 +999,7 @@
  }
  
  /// Ensures we can always fit all our ACKs in a single minimum-MTU packet with room to spare
@@ -306,6 +312,83 @@
  
  #[cfg(test)]
  mod test {
+@@ -932,32 +1010,28 @@
+         let mut dedup = Dedup::new();
+         assert!(!dedup.insert(0));
+         assert_eq!(dedup.next, 1);
+-        assert_eq!(dedup.window, 0b1);
+         assert!(dedup.insert(0));
+         assert_eq!(dedup.next, 1);
+-        assert_eq!(dedup.window, 0b1);
+         assert!(!dedup.insert(1));
+         assert_eq!(dedup.next, 2);
+-        assert_eq!(dedup.window, 0b11);
+         assert!(!dedup.insert(2));
+         assert_eq!(dedup.next, 3);
+-        assert_eq!(dedup.window, 0b111);
+         assert!(!dedup.insert(4));
+         assert_eq!(dedup.next, 5);
+-        assert_eq!(dedup.window, 0b11110);
+         assert!(!dedup.insert(7));
+         assert_eq!(dedup.next, 8);
+-        assert_eq!(dedup.window, 0b1111_0100);
+         assert!(dedup.insert(4));
++        assert!(dedup.missing_in_interval(2, 7));
+         assert!(!dedup.insert(3));
+         assert_eq!(dedup.next, 8);
+-        assert_eq!(dedup.window, 0b1111_1100);
+         assert!(!dedup.insert(6));
+         assert_eq!(dedup.next, 8);
+-        assert_eq!(dedup.window, 0b1111_1101);
+         assert!(!dedup.insert(5));
+         assert_eq!(dedup.next, 8);
+-        assert_eq!(dedup.window, 0b1111_1111);
++        assert!(!dedup.missing_in_interval(0, 7));
++        for pn in 0..=7 {
++            assert!(dedup.insert(pn));
++        }
+     }
+ 
+     #[test]
+@@ -974,13 +1048,13 @@
+     #[test]
+     fn jump() {
+         let mut dedup = Dedup::new();
+-        dedup.insert(2 * WINDOW_SIZE);
++        assert!(!dedup.insert(2 * WINDOW_SIZE));
+         assert!(dedup.insert(WINDOW_SIZE));
+         assert_eq!(dedup.next, 2 * WINDOW_SIZE + 1);
+-        assert_eq!(dedup.window, 0);
+         assert!(!dedup.insert(WINDOW_SIZE + 1));
+         assert_eq!(dedup.next, 2 * WINDOW_SIZE + 1);
+-        assert_eq!(dedup.window, 1 << (WINDOW_SIZE - 2));
++        assert!(dedup.insert(WINDOW_SIZE + 1));
++        assert!(!dedup.insert(WINDOW_SIZE + 2));
+     }
+ 
+     #[test]
+@@ -1040,13 +1114,16 @@
+ 
+         dedup.insert(170);
+         dedup.insert(172);
+-        dedup.insert(300);
++        assert_eq!(dedup.smallest_missing_in_interval(170, 172), Some(171));
++        dedup.insert(172 + WINDOW_SIZE);
+         assert_eq!(dedup.smallest_missing_in_interval(170, 172), None);
+ 
+-        dedup.insert(500);
+-        assert_eq!(dedup.smallest_missing_in_interval(0, 500), Some(372));
+-        assert_eq!(dedup.smallest_missing_in_interval(0, 373), Some(372));
+-        assert_eq!(dedup.smallest_missing_in_interval(0, 372), None);
++        let top = 172 + WINDOW_SIZE + 200;
++        let edge = top - (WINDOW_SIZE - 1);
++        dedup.insert(top);
++        assert_eq!(dedup.smallest_missing_in_interval(0, top), Some(edge));
++        assert_eq!(dedup.smallest_missing_in_interval(0, edge + 1), Some(edge));
++        assert_eq!(dedup.smallest_missing_in_interval(0, edge), None);
+     }
+ 
+     #[test]
 --- a/src/connection/mod.rs
 +++ b/src/connection/mod.rs
 @@ -624,11 +624,21 @@
@@ -544,7 +627,7 @@
      }
 --- a/src/congestion/bbr/bw_estimation.rs
 +++ b/src/congestion/bbr/bw_estimation.rs
-@@ -3,76 +3,176 @@
+@@ -3,76 +3,186 @@
  use super::min_max::MinMax;
  use crate::{Duration, Instant};
  
@@ -617,12 +700,21 @@
 +        let is_idle_gap = self
 +            .last_ack_time
 +            .map_or(true, |prev| now.saturating_duration_since(prev) > idle_thresh);
++        self.total_acked = self.total_acked.saturating_add(bytes);
 +        if is_idle_gap || self.window_start_time.is_none() {
++            // Exclude the opening ACK batch at t=0 from `delivered` so bytes arriving in
++            // zero elapsed time never inflate the first window after connect or idle.
 +            self.window_start_time = Some(now);
 +            self.window_start_acked = self.total_acked;
 +            self.window_first_sent = Some(sent);
 +            self.window_last_sent = Some(sent);
 +            self.window_reordered = false;
++        } else if self.window_start_time == Some(now) {
++            self.window_start_acked = self.total_acked;
++            self.window_first_sent = Some(
++                self.window_first_sent.map_or(sent, |prev| prev.max(sent)),
++            );
++            self.window_last_sent = self.window_first_sent;
 +        } else {
 +            if self.window_first_sent.is_none() {
 +                self.window_first_sent = Some(sent);
@@ -636,7 +728,6 @@
 +                self.window_last_sent = Some(sent);
 +            }
 +        }
-+        self.total_acked = self.total_acked.saturating_add(bytes);
 +        self.last_ack_time = Some(now);
 +    }
 +
@@ -659,8 +750,8 @@
 -        _sent: Instant,
 -        bytes: u64,
 -        round: u64,
--        app_limited: bool,
 +        current_round: u64,
+         app_limited: bool,
 +        is_draining: bool,
 +        high_loss: bool,
 +        policer_loss: bool,
@@ -753,7 +844,8 @@
 +            let bloat_delta = adaptive_bloat_delta(min_rtt, rtt_var);
 +            let queue_inflated = !min_rtt.is_zero() && srtt > min_rtt + bloat_delta;
 +
-+            let severe_bloat = !min_rtt.is_zero()
++            let severe_bloat = !app_limited
++                && !min_rtt.is_zero()
 +                && srtt > min_rtt.saturating_mul(2)
 +                && !high_loss;
 +            if severe_bloat && delivered >= 32 * 1024 && cur_max > 0 && bandwidth * 4 < cur_max * 3 {
@@ -769,7 +861,7 @@
 +                self.high_bloat_low_bw_strikes = 0;
 +            }
 +
-+            let allow_downward = (!is_draining && (queue_inflated || policer_loss))
++            let allow_downward = (!app_limited && !is_draining && (queue_inflated || policer_loss))
 +                && delivered >= 32 * 1024;
 +            if bandwidth > cur_max || allow_downward {
 +                self.max_filter.update_max(current_round, bandwidth);
@@ -779,7 +871,7 @@
      }
  
      pub(crate) fn get_estimate(&self) -> u64 {
-@@ -84,8 +184,8 @@
+@@ -84,8 +194,8 @@
          if window_duration_ns == 0 {
              return None;
          }
@@ -790,6 +882,79 @@
          Some(bytes_per_second)
      }
  }
+@@ -99,3 +209,72 @@
+         )
+     }
+ }
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn first_ack_not_counted_in_zero_time() {
++        let mut est = BandwidthEstimation::default();
++        let t0 = Instant::now();
++        let min_rtt = Duration::from_millis(100);
++        for i in 0u64..10 {
++            let now = t0 + Duration::from_millis(i * 10);
++            est.on_ack(now, now, 100_000);
++            est.end_acks(
++                now,
++                i,
++                false,
++                false,
++                false,
++                false,
++                min_rtt,
++                min_rtt,
++                Duration::from_millis(2),
++            );
++        }
++        assert_eq!(est.get_estimate(), 10_000_000);
++    }
++
++    #[test]
++    fn app_limited_does_not_trigger_three_strike_reset() {
++        let mut est = BandwidthEstimation::default();
++        let t0 = Instant::now();
++        let min_rtt = Duration::from_millis(100);
++        for i in 0u64..10 {
++            let now = t0 + Duration::from_millis(i * 10);
++            est.on_ack(now, now, 200_000);
++            est.end_acks(
++                now,
++                1,
++                false,
++                false,
++                false,
++                false,
++                min_rtt,
++                min_rtt,
++                Duration::from_millis(2),
++            );
++        }
++        assert_eq!(est.get_estimate(), 20_000_000);
++
++        let bloat_rtt = Duration::from_millis(250);
++        for i in 1u64..=10 {
++            let now = t0 + Duration::from_millis(100 + i * 60);
++            est.on_ack(now, now, 60_000);
++            est.end_acks(
++                now,
++                2 + i,
++                true,
++                false,
++                false,
++                false,
++                min_rtt,
++                bloat_rtt,
++                Duration::from_millis(5),
++            );
++        }
++        assert_eq!(est.get_estimate(), 20_000_000);
++    }
++}
 --- a/src/congestion/bbr/mod.rs
 +++ b/src/congestion/bbr/mod.rs
 @@ -6,7 +6,7 @@
@@ -1364,7 +1529,7 @@
          if let Some(largest_acked_packet) = largest_packet_num_acked {
              self.max_acked_packet_number = largest_acked_packet;
          }
-@@ -438,14 +452,58 @@
+@@ -438,14 +452,60 @@
                  self.max_acked_packet_number > self.current_round_trip_end_packet_number;
              if is_round_start {
                  self.current_round_trip_end_packet_number = self.max_sent_packet_number;
@@ -1383,7 +1548,8 @@
 +            .round_lost_bytes
 +            .saturating_add(self.loss_state.lost_bytes);
 +
-+        let denom = self.round_acked_bytes.max(self.current_mtu * 10);
++        // Floor at 50 * MTU so 1 single lost packet early in a round never trips >2% high_loss.
++        let denom = self.round_acked_bytes.max(self.current_mtu * 50);
 +        let high_loss = self.loss_state.has_losses()
 +            && self.round_lost_bytes.saturating_mul(50) > denom;
 +        let policer_min_sample = (in_flight / 2).max(self.current_mtu * 40);
@@ -1395,6 +1561,7 @@
 +        self.max_bandwidth.end_acks(
 +            now,
 +            self.round_count,
++            app_limited,
 +            self.pacing_gain < GAIN_UNIT,
 +            high_loss,
 +            policer_loss,
@@ -1429,7 +1596,7 @@
          }
  
          if is_round_start && !self.is_at_full_bandwidth {
-@@ -453,16 +511,15 @@
+@@ -453,16 +513,15 @@
          }
  
          self.maybe_exit_startup_or_drain(now, in_flight);
@@ -1447,7 +1614,7 @@
      }
  
      fn on_congestion_event(
-@@ -472,7 +529,11 @@
+@@ -472,7 +531,11 @@
          _is_persistent_congestion: bool,
          lost_bytes: u64,
      ) {
@@ -1460,7 +1627,7 @@
      }
  
      fn on_mtu_update(&mut self, new_mtu: u16) {
-@@ -491,6 +552,14 @@
+@@ -491,6 +554,14 @@
          self.cwnd
      }
  
@@ -1475,7 +1642,7 @@
      fn metrics(&self) -> ControllerMetrics {
          ControllerMetrics {
              congestion_window: self.window(),
-@@ -519,9 +588,6 @@
+@@ -519,9 +590,6 @@
  }
  
  impl BbrConfig {
@@ -1485,7 +1652,7 @@
      pub fn initial_window(&mut self, value: u64) -> &mut Self {
          self.initial_window = value;
          self
-@@ -557,26 +623,19 @@
+@@ -557,26 +625,19 @@
          round: u64,
          max_bandwidth: u64,
      ) -> u64 {
@@ -1517,7 +1684,7 @@
          let diff = self.aggregation_epoch_bytes - expected_bytes_acked;
          self.max_ack_height.update_max(round, diff);
          diff
-@@ -585,27 +644,16 @@
+@@ -585,27 +646,16 @@
  
  #[derive(Debug, Clone, Copy, Eq, PartialEq)]
  enum Mode {
@@ -1545,7 +1712,7 @@
      Growth,
  }
  
-@@ -633,19 +681,3 @@
+@@ -633,19 +683,3 @@
  fn calculate_min_window(current_mtu: u64) -> u64 {
      4 * current_mtu
  }
