@@ -917,6 +917,14 @@ fn build_client_config_with_transport(
 ) -> Result<ClientConfig> {
     let mut roots = rustls::RootCertStore::empty();
     roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    if let Ok(ca_path) = std::env::var("QUIC_PEP_TEST_CA") {
+        let pem = std::fs::read(&ca_path)
+            .with_context(|| format!("read QUIC_PEP_TEST_CA {}", ca_path))?;
+        let mut rd = std::io::BufReader::new(pem.as_slice());
+        for cert in rustls_pemfile::certs(&mut rd) {
+            roots.add(cert?).context("add test CA cert")?;
+        }
+    }
 
     let mut tls_cfg = rustls::ClientConfig::builder_with_provider(crypto_provider())
         .with_protocol_versions(&[&rustls::version::TLS13])

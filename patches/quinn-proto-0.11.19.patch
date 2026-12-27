@@ -4,7 +4,7 @@
      /// Number of ack-eliciting bytes that may be in flight
      fn window(&self) -> u64;
  
-+    /// Optional explicit pacing rate in bytes/sec for rate-based controllers (e.g. BBRv3).
++    /// Optional explicit pacing rate in bytes/sec for rate-based controllers.
 +    fn pacing_rate(&self) -> Option<u64> {
 +        None
 +    }
@@ -12,6 +12,300 @@
      /// Retrieve implementation-specific metrics used to populate `qlog` traces when they are enabled
      fn metrics(&self) -> ControllerMetrics {
          ControllerMetrics {
+--- a/src/connection/paths.rs
++++ b/src/connection/paths.rs
+@@ -327,6 +327,11 @@
+         self.min
+     }
+ 
++    /// Current RFC 6298 RTT variance (jitter estimate).
++    pub(crate) fn var(&self) -> Duration {
++        self.var
++    }
++
+     // PTO computed as described in RFC9002#6.2.1
+     pub(crate) fn pto_base(&self) -> Duration {
+         self.get() + cmp::max(4 * self.var, TIMER_GRANULARITY)
+--- a/src/connection/spaces.rs
++++ b/src/connection/spaces.rs
+@@ -67,6 +67,23 @@
+     pub(super) immediate_ack_pending: bool,
+     /// Number of packets sent in the current key phase
+     pub(super) sent_with_keys: u64,
++    /// Time-spaced ring buffer of (packet_number, time_sent) recently declared lost in Data
++    /// space to detect spurious losses caused by packet reordering (RFC 8985 / RACK).
++    pub(super) recent_pkt_lost: [(u64, Option<Instant>); 64],
++    pub(super) recent_pkt_lost_idx: u8,
++    pub(super) recent_pkt_lost_len: u8,
++    pub(super) last_recorded_lost_sent: Option<Instant>,
++    /// When active (`now < until`), reordering has been confirmed via spurious loss;
++    /// use RFC 8985 send-time reordering window + RTT-collapse-safe loss_delay instead of
++    /// static `packet_threshold = 3`.
++    pub(super) rack_until: Option<Instant>,
++    /// 2-bucket sliding max (rotates every 2.5s) of observed reordering send-time span
++    /// (`largest_acked_sent - late_pkt_sent`) and delayed RTT (`now - late_pkt_sent`).
++    pub(super) rack_bucket_start: Option<Instant>,
++    pub(super) rack_reo_curr: Duration,
++    pub(super) rack_reo_prev: Duration,
++    pub(super) rack_rtt_curr: Duration,
++    pub(super) rack_rtt_prev: Duration,
+ }
+ 
+ impl PacketSpace {
+@@ -97,7 +114,84 @@
+             ping_pending: false,
+             immediate_ack_pending: false,
+             sent_with_keys: 0,
+-        }
++            recent_pkt_lost: [(0, None); 64],
++            recent_pkt_lost_idx: 0,
++            recent_pkt_lost_len: 0,
++            last_recorded_lost_sent: None,
++            rack_until: None,
++            rack_bucket_start: None,
++            rack_reo_curr: Duration::ZERO,
++            rack_reo_prev: Duration::ZERO,
++            rack_rtt_curr: Duration::ZERO,
++            rack_rtt_prev: Duration::ZERO,
++        }
++    }
++
++    #[inline]
++    pub(super) fn clear_recent_pkt_lost(&mut self) {
++        self.recent_pkt_lost_idx = 0;
++        self.recent_pkt_lost_len = 0;
++        self.last_recorded_lost_sent = None;
++    }
++
++    /// Returns the oldest `time_sent` among recently-lost packets contained in `range`.
++    #[inline]
++    pub(super) fn ack_range_oldest_recent_lost(
++        &self,
++        range: &std::ops::RangeInclusive<u64>,
++    ) -> Option<Instant> {
++        let len = self.recent_pkt_lost_len as usize;
++        let mut oldest: Option<Instant> = None;
++        for &(pn, sent_opt) in &self.recent_pkt_lost[..len] {
++            if range.contains(&pn) {
++                if let Some(sent) = sent_opt {
++                    oldest = Some(oldest.map_or(sent, |cur| cur.min(sent)));
++                }
++            }
++        }
++        oldest
++    }
++
++    #[inline]
++    pub(super) fn record_rack_sample(&mut self, now: Instant, obs_reo: Duration, obs_rtt: Duration) {
++        const BUCKET_DUR: Duration = Duration::from_millis(2500);
++        match self.rack_bucket_start {
++            None => {
++                self.rack_bucket_start = Some(now);
++            }
++            Some(start) => {
++                let elapsed = now.saturating_duration_since(start);
++                if elapsed >= BUCKET_DUR.saturating_mul(2) {
++                    self.rack_reo_prev = Duration::ZERO;
++                    self.rack_reo_curr = Duration::ZERO;
++                    self.rack_rtt_prev = Duration::ZERO;
++                    self.rack_rtt_curr = Duration::ZERO;
++                    self.rack_bucket_start = Some(now);
++                } else if elapsed >= BUCKET_DUR {
++                    self.rack_reo_prev = self.rack_reo_curr;
++                    self.rack_reo_curr = Duration::ZERO;
++                    self.rack_rtt_prev = self.rack_rtt_curr;
++                    self.rack_rtt_curr = Duration::ZERO;
++                    self.rack_bucket_start = Some(now);
++                }
++            }
++        }
++        if obs_reo > self.rack_reo_curr {
++            self.rack_reo_curr = obs_reo;
++        }
++        if obs_rtt > self.rack_rtt_curr {
++            self.rack_rtt_curr = obs_rtt;
++        }
++    }
++
++    #[inline]
++    pub(super) fn rack_max_reo(&self) -> Duration {
++        self.rack_reo_curr.max(self.rack_reo_prev)
++    }
++
++    #[inline]
++    pub(super) fn rack_max_rtt(&self) -> Duration {
++        self.rack_rtt_curr.max(self.rack_rtt_prev)
+     }
+ 
+     /// Queue data for a tail loss probe (or anti-amplification deadlock prevention) packet
+@@ -467,25 +561,25 @@
+ ///     ^        ^ ^
+ /// window highest next
+ /// ```
++/// 4,032-packet zero-heap O(1) ring bitset (512 bytes inline) replacing the 129-packet
++/// u128 bitfield (only 12.9ms @ 100Mbps), preventing severe packet reordering from dropping
++/// valid delayed packets at the receiver anti-replay window.
++const DEDUP_WORDS: usize = 64;
++const WINDOW_SIZE: u64 = ((DEDUP_WORDS - 1) * 64) as u64; // 4032 packets, zero wrap aliasing
++
+ pub(super) struct Dedup {
+-    window: Window,
++    words: [u64; DEDUP_WORDS],
+     /// Lowest packet number higher than all yet authenticated.
+     next: u64,
+ }
+-
+-/// Inner bitfield type.
+-///
+-/// Because QUIC never reuses packet numbers, this only needs to be large enough to deal with
+-/// packets that are reordered but still delivered in a timely manner.
+-type Window = u128;
+-
+-/// Number of packets tracked by `Dedup`.
+-const WINDOW_SIZE: u64 = 1 + mem::size_of::<Window>() as u64 * 8;
+ 
+ impl Dedup {
+     /// Construct an empty window positioned at the start.
+     pub(super) fn new() -> Self {
+-        Self { window: 0, next: 0 }
++        Self {
++            words: [0; DEDUP_WORDS],
++            next: 0,
++        }
+     }
+ 
+     /// Highest packet number authenticated.
+@@ -497,25 +591,32 @@
+     ///
+     /// Returns whether the packet might be a duplicate.
+     pub(super) fn insert(&mut self, packet: u64) -> bool {
+-        if let Some(diff) = packet.checked_sub(self.next) {
+-            // Right of window
+-            self.window = ((self.window << 1) | 1)
+-                .checked_shl(cmp::min(diff, u64::from(u32::MAX)) as u32)
+-                .unwrap_or(0);
++        if self.next == 0 {
++            let new_word = packet >> 6;
++            self.words[(new_word as usize) & (DEDUP_WORDS - 1)] |= 1u64 << (packet & 63);
++            self.next = packet + 1;
++            return false;
++        }
++        if packet >= self.next {
++            let prev_word = (self.next - 1) >> 6;
++            let new_word = packet >> 6;
++            let word_diff = new_word - prev_word;
++            if word_diff >= DEDUP_WORDS as u64 {
++                self.words = [0; DEDUP_WORDS];
++            } else if word_diff > 0 {
++                for w in (prev_word + 1)..=new_word {
++                    self.words[(w as usize) & (DEDUP_WORDS - 1)] = 0;
++                }
++            }
++            self.words[(new_word as usize) & (DEDUP_WORDS - 1)] |= 1u64 << (packet & 63);
+             self.next = packet + 1;
+             false
+         } else if self.highest() - packet < WINDOW_SIZE {
+-            // Within window
+-            if let Some(bit) = (self.highest() - packet).checked_sub(1) {
+-                // < highest
+-                let mask = 1 << bit;
+-                let duplicate = self.window & mask != 0;
+-                self.window |= mask;
+-                duplicate
+-            } else {
+-                // == highest
+-                true
+-            }
++            let w = ((packet >> 6) as usize) & (DEDUP_WORDS - 1);
++            let mask = 1u64 << (packet & 63);
++            let duplicate = (self.words[w] & mask) != 0;
++            self.words[w] |= mask;
++            duplicate
+         } else {
+             // Left of window
+             true
+@@ -528,51 +629,29 @@
+     fn smallest_missing_in_interval(&self, lower_bound: u64, upper_bound: u64) -> Option<u64> {
+         debug_assert!(lower_bound <= upper_bound);
+         debug_assert!(upper_bound <= self.highest());
+-        const BITFIELD_SIZE: u64 = (mem::size_of::<Window>() * 8) as u64;
+-
+-        // Since we already know the packets at the boundaries have been received, we only need to
+-        // check those in between them (this removes the necessity of extra logic to deal with the
+-        // highest packet, which is stored outside the bitfield)
+-        let lower_bound = lower_bound + 1;
+-        let upper_bound = upper_bound.saturating_sub(1);
+-
+-        // Note: the offsets are counted from the right
+-        // The highest packet is not included in the bitfield, so we subtract 1 to account for that
+-        let start_offset = (self.highest() - upper_bound).max(1) - 1;
+-        if start_offset >= BITFIELD_SIZE {
+-            // The start offset is outside of the window. All packets outside of the window are
+-            // considered to be received.
++        let min_tracked = self.highest().saturating_sub(WINDOW_SIZE - 1);
++        let start = lower_bound.saturating_add(1).max(min_tracked);
++        if upper_bound == 0 || start >= upper_bound {
+             return None;
+         }
+-
+-        let end_offset_exclusive = self.highest().saturating_sub(lower_bound);
+-
+-        // The range is clamped at the edge of the window, because any earlier packets are
+-        // considered to be received
+-        let range_len = end_offset_exclusive
+-            .saturating_sub(start_offset)
+-            .min(BITFIELD_SIZE);
+-        if range_len == 0 {
+-            return None;
+-        }
+-
+-        // Ensure the shift is within bounds (we already know start_offset < BITFIELD_SIZE,
+-        // because of the early return)
+-        let mask = if range_len == BITFIELD_SIZE {
+-            u128::MAX
+-        } else {
+-            ((1u128 << range_len) - 1) << start_offset
+-        };
+-        let gaps = !self.window & mask;
+-
+-        let smallest_missing_offset = 128 - gaps.leading_zeros() as u64;
+-        let smallest_missing_packet = self.highest() - smallest_missing_offset;
+-
+-        if smallest_missing_packet <= upper_bound {
+-            Some(smallest_missing_packet)
+-        } else {
+-            None
+-        }
++        let end = upper_bound - 1;
++        let start_w = start >> 6;
++        let end_w = end >> 6;
++        for w in start_w..=end_w {
++            let lo_bit = if w == start_w { start & 63 } else { 0 };
++            let hi_bit = if w == end_w { end & 63 } else { 63 };
++            let count = hi_bit - lo_bit + 1;
++            let mask = if count == 64 {
++                u64::MAX
++            } else {
++                ((1u64 << count) - 1) << lo_bit
++            };
++            let missing = !self.words[(w as usize) & (DEDUP_WORDS - 1)] & mask;
++            if missing != 0 {
++                return Some((w << 6) + missing.trailing_zeros() as u64);
++            }
++        }
++        None
+     }
+ 
+     /// Returns true if there are any missing packets between the provided interval
+@@ -921,7 +1000,7 @@
+ }
+ 
+ /// Ensures we can always fit all our ACKs in a single minimum-MTU packet with room to spare
+-const MAX_ACK_BLOCKS: usize = 64;
++const MAX_ACK_BLOCKS: usize = 256;
+ 
+ #[cfg(test)]
+ mod test {
 --- a/src/connection/mod.rs
 +++ b/src/connection/mod.rs
 @@ -624,11 +624,21 @@
@@ -37,6 +331,201 @@
                          now,
                      ) {
                          self.timers.set(Timer::Pacing, delay);
+@@ -1471,6 +1481,7 @@
+         if ack.largest >= self.spaces[space].next_packet_number {
+             return Err(TransportError::PROTOCOL_VIOLATION("unsent packet acked"));
+         }
++        let prev_largest_acked = self.spaces[space].largest_acked_packet;
+         let new_largest = {
+             let space = &mut self.spaces[space];
+             if space.largest_acked_packet.is_none_or(|pn| ack.largest > pn) {
+@@ -1488,16 +1499,67 @@
+         };
+ 
+         // Avoid DoS from unreasonably huge ack ranges by filtering out just the new acks.
++        // Also scan raw ACK ranges (before sent_packets filtering) for spurious loss of
++        // packets previously declared lost (which were already removed from sent_packets).
++        // O(<=64) integer range checks per ACK range, zero DoS risk.
++        const RACK_HOLD_DURATION: Duration = Duration::from_secs(5);
++        let use_rack = space == SpaceId::Data;
++        let mut oldest_spurious_sent: Option<Instant> = None;
+         let mut newly_acked = ArrayRangeSet::new();
+         for range in ack.iter() {
+             self.packet_number_filter.check_ack(space, range.clone())?;
++            if use_rack {
++                if let Some(sent) = self.spaces[space].ack_range_oldest_recent_lost(&range) {
++                    oldest_spurious_sent =
++                        Some(oldest_spurious_sent.map_or(sent, |cur| cur.min(sent)));
++                }
++            }
+             for (&pn, _) in self.spaces[space].sent_packets.range(range) {
+                 newly_acked.insert_one(pn);
+             }
+         }
++        if let Some(spurious_sent) = oldest_spurious_sent {
++            let sp = &mut self.spaces[space];
++            let obs_reo = sp
++                .largest_acked_packet_sent
++                .saturating_duration_since(spurious_sent);
++            let obs_rtt = now.saturating_duration_since(spurious_sent);
++            sp.record_rack_sample(now, obs_reo, obs_rtt);
++            sp.clear_recent_pkt_lost();
++            sp.rack_until = Some(now + RACK_HOLD_DURATION);
++        }
+ 
+         if newly_acked.is_empty() {
+             return Ok(());
++        }
++
++        // Renew RACK hold window and continuously calibrate observed reordering delay/RTT
++        // while out-of-order packets continue arriving. Auto-expires back to packet_threshold=3
++        // after 5s of clean in-order delivery.
++        if use_rack {
++            if let (Some(until), Some(prev_largest)) =
++                (self.spaces[space].rack_until, prev_largest_acked)
++            {
++                if now < until {
++                    let pkt_thresh = self.config.packet_threshold as u64;
++                    if let Some(min_pn) = newly_acked.elts().next() {
++                        if min_pn.saturating_add(pkt_thresh) <= prev_largest {
++                            if let Some(info) = self.spaces[space].sent_packets.get(&min_pn) {
++                                let min_sent = info.time_sent;
++                                let sp = &mut self.spaces[space];
++                                let obs_reo = sp
++                                    .largest_acked_packet_sent
++                                    .saturating_duration_since(min_sent);
++                                let obs_rtt = now.saturating_duration_since(min_sent);
++                                sp.record_rack_sample(now, obs_reo, obs_rtt);
++                                sp.rack_until = Some(now + RACK_HOLD_DURATION);
++                            }
++                        }
++                    }
++                } else {
++                    self.spaces[space].rack_until = None;
++                }
++            }
+         }
+ 
+         let mut ack_eliciting_acked = false;
+@@ -1694,9 +1756,37 @@
+         let mut lost_mtu_probe = None;
+         let in_flight_mtu_probe = self.path.mtud.in_flight_mtu_probe();
+         let rtt = self.path.rtt.conservative();
+-        let loss_delay = cmp::max(rtt.mul_f32(self.config.time_threshold), TIMER_GRANULARITY);
++        let base_loss_delay = cmp::max(rtt.mul_f32(self.config.time_threshold), TIMER_GRANULARITY);
++        let use_rack = pn_space == SpaceId::Data;
++        let rack_active =
++            use_rack && self.spaces[pn_space].rack_until.is_some_and(|until| now < until);
++        let (loss_delay, rack_reo_wnd) = if rack_active {
++            // Under confirmed packet reordering, guard time-based loss_delay with observed
++            // delayed-packet RTT (capped at base_loss_delay + 100ms so transient Startup
++            // bufferbloat never slows real loss recovery) and apply RFC 8985 send-time
++            // reordering detection (`largest_acked_sent - info.time_sent >= rack_reo_wnd`).
++            let obs_rtt = self.spaces[pn_space].rack_max_rtt();
++            let rtt_floor = obs_rtt.saturating_add((obs_rtt / 8).max(Duration::from_millis(20)));
++            let max_rack_delay = base_loss_delay.saturating_add(Duration::from_millis(100));
++            let eff_loss_delay = cmp::max(base_loss_delay, rtt_floor.min(max_rack_delay))
++                .min(Duration::from_secs(2));
++            let min_reo = (self.path.rtt.get() / 4)
++                .clamp(Duration::from_millis(15), Duration::from_millis(75));
++            let obs_reo = self.spaces[pn_space].rack_max_reo();
++            let reo_margin =
++                (obs_reo / 4).clamp(Duration::from_millis(20), Duration::from_millis(50));
++            let max_reo_cap = eff_loss_delay.min(Duration::from_millis(240));
++            let eff_reo_wnd = obs_reo
++                .saturating_add(reo_margin)
++                .max(min_reo)
++                .min(max_reo_cap);
++            (eff_loss_delay, eff_reo_wnd)
++        } else {
++            (base_loss_delay, Duration::ZERO)
++        };
+ 
+         let largest_acked_packet = self.spaces[pn_space].largest_acked_packet.unwrap();
++        let largest_acked_sent = self.spaces[pn_space].largest_acked_packet_sent;
+         let packet_threshold = self.config.packet_threshold as u64;
+         let mut size_of_lost_packets = 0u64;
+ 
+@@ -1709,10 +1799,18 @@
+         let mut prev_packet = None;
+         let mut in_persistent_congestion = false;
+ 
+-        let space = &mut self.spaces[pn_space];
+-        space.loss_time = None;
+-
+-        for (&packet, info) in space.sent_packets.range(0..largest_acked_packet) {
++        let PacketSpace {
++            ref sent_packets,
++            ref mut loss_time,
++            ref mut recent_pkt_lost,
++            ref mut recent_pkt_lost_idx,
++            ref mut recent_pkt_lost_len,
++            ref mut last_recorded_lost_sent,
++            ..
++        } = self.spaces[pn_space];
++        *loss_time = None;
++
++        for (&packet, info) in sent_packets.range(0..largest_acked_packet) {
+             if prev_packet != Some(packet.wrapping_sub(1)) {
+                 // An intervening packet was acknowledged
+                 persistent_congestion_start = None;
+@@ -1722,13 +1820,34 @@
+             // However, we avoid this subtraction as it can panic and there's no
+             // saturating equivalent of this substraction operation with a Duration.
+             let packet_too_old = now.saturating_duration_since(info.time_sent) >= loss_delay;
+-            if packet_too_old || largest_acked_packet >= packet + packet_threshold {
++            let rack_reo_lost = rack_active
++                && largest_acked_sent.saturating_duration_since(info.time_sent) >= rack_reo_wnd;
++            let pkt_thresh_lost = !rack_active && largest_acked_packet >= packet + packet_threshold;
++            if packet_too_old || rack_reo_lost || pkt_thresh_lost {
+                 if Some(packet) == in_flight_mtu_probe {
+                     // Lost MTU probes are not included in `lost_packets`, because they should not
+                     // trigger a congestion control response
+                     lost_mtu_probe = in_flight_mtu_probe;
+                 } else {
+                     lost_packets.push(packet);
++                    if use_rack {
++                        // Sample at most 1 lost packet per 4ms of send time so the 64-slot
++                        // zero-heap ring covers >=256ms of continuous loss history and a
++                        // burst of spurious losses never evicts older delayed packets.
++                        let should_rec = last_recorded_lost_sent.map_or(true, |prev| {
++                            info.time_sent.saturating_duration_since(prev)
++                                >= Duration::from_millis(4)
++                        });
++                        if should_rec {
++                            let idx = *recent_pkt_lost_idx as usize;
++                            recent_pkt_lost[idx] = (packet, Some(info.time_sent));
++                            *recent_pkt_lost_idx = ((idx + 1) & 63) as u8;
++                            if *recent_pkt_lost_len < 64 {
++                                *recent_pkt_lost_len += 1;
++                            }
++                            *last_recorded_lost_sent = Some(info.time_sent);
++                        }
++                    }
+                     size_of_lost_packets += info.size as u64;
+                     if info.ack_eliciting && due_to_ack {
+                         match persistent_congestion_start {
+@@ -1751,12 +1870,16 @@
+                 }
+             } else {
+                 let next_loss_time = info.time_sent + loss_delay;
+-                space.loss_time = Some(
+-                    space
+-                        .loss_time
+-                        .map_or(next_loss_time, |x| cmp::min(x, next_loss_time)),
++                *loss_time = Some(
++                    loss_time.map_or(next_loss_time, |x| cmp::min(x, next_loss_time)),
+                 );
+                 persistent_congestion_start = None;
++                if rack_active {
++                    // Both `packet_too_old` and `rack_reo_lost` are monotonic in `info.time_sent`,
++                    // and `sent_packets` is monotonically ordered by `time_sent`. Early break
++                    // keeps this O(lost + 1).
++                    break;
++                }
+             }
+ 
+             prev_packet = Some(packet);
 --- a/src/congestion/bbr/min_max.rs
 +++ b/src/congestion/bbr/min_max.rs
 @@ -35,6 +35,13 @@
@@ -55,11 +544,24 @@
      }
 --- a/src/congestion/bbr/bw_estimation.rs
 +++ b/src/congestion/bbr/bw_estimation.rs
-@@ -3,76 +3,170 @@
+@@ -3,76 +3,176 @@
  use super::min_max::MinMax;
  use crate::{Duration, Instant};
  
 -#[derive(Clone, Debug, Default)]
++/// Adaptive RTT + jitter-aware queue bloat threshold.
++/// Eliminates the 150ms blind spot on low-RTT (10-50ms) links while staying immune to
++/// +/-20-40ms cellular/long-tail jitter on 280ms WAN links.
++#[inline]
++pub(crate) fn adaptive_bloat_delta(min_rtt: Duration, rtt_var: Duration) -> Duration {
++    let pct_base = (min_rtt.saturating_mul(3) / 5)
++        .clamp(Duration::from_millis(25), Duration::from_millis(160));
++    let jitter_guard = rtt_var
++        .saturating_mul(4)
++        .min(Duration::from_millis(160));
++    pct_base.max(jitter_guard)
++}
++
 +#[derive(Clone, Debug)]
  pub(crate) struct BandwidthEstimation {
      total_acked: u64,
@@ -75,6 +577,7 @@
 +    window_start_time: Option<Instant>,
 +    window_first_sent: Option<Instant>,
 +    window_last_sent: Option<Instant>,
++    window_reordered: bool,
 +    last_ack_time: Option<Instant>,
 +    last_min_rtt: Duration,
 +    high_bloat_low_bw_strikes: u8,
@@ -91,11 +594,10 @@
 +            window_start_time: None,
 +            window_first_sent: None,
 +            window_last_sent: None,
++            window_reordered: false,
 +            last_ack_time: None,
 +            last_min_rtt: Duration::ZERO,
 +            high_bloat_low_bw_strikes: 0,
-+            // 7-round window matches the 5-round ProbeBw cycle (+2 rounds slack) so
-+            // steady links keep their peak while throttled/step-down links adapt downward cleanly.
 +            max_filter: MinMax::with_window(7),
 +        }
 +    }
@@ -108,20 +610,9 @@
 -        self.prev_sent_time = self.sent_time;
 -        self.sent_time = Some(now);
 -    }
-+    pub(crate) fn on_sent(&mut self, _now: Instant, _bytes: u64) {}
- 
-     pub(crate) fn on_ack(
-         &mut self,
-         now: Instant,
--        _sent: Instant,
-+        sent: Instant,
-         bytes: u64,
--        round: u64,
--        app_limited: bool,
-+        _round: u64,
-+        _app_limited: bool,
-     ) {
--        self.prev_total_acked = self.total_acked;
+-
+-    pub(crate) fn on_ack(
++    pub(crate) fn on_ack(&mut self, now: Instant, sent: Instant, bytes: u64) {
 +        let idle_thresh = (self.last_min_rtt * 2).max(Duration::from_millis(500));
 +        let is_idle_gap = self
 +            .last_ack_time
@@ -131,23 +622,67 @@
 +            self.window_start_acked = self.total_acked;
 +            self.window_first_sent = Some(sent);
 +            self.window_last_sent = Some(sent);
++            self.window_reordered = false;
 +        } else {
-+            // Never drag window_first_sent backward with .min(sent): a single late
-+            // reordered/retransmitted packet from 1 RTT earlier would inflate send_dt
-+            // by 3-4x and crush measured bandwidth during 5-15% random link loss.
-+            self.window_last_sent = Some(
-+                self.window_last_sent
-+                    .map_or(sent, |last| last.max(sent)),
-+            );
++            if self.window_first_sent.is_none() {
++                self.window_first_sent = Some(sent);
++            }
++            if let Some(last) = self.window_last_sent {
++                if last.saturating_duration_since(sent) > Duration::from_millis(5) {
++                    self.window_reordered = true;
++                }
++                self.window_last_sent = Some(last.max(sent));
++            } else {
++                self.window_last_sent = Some(sent);
++            }
 +        }
-         self.total_acked += bytes;
++        self.total_acked = self.total_acked.saturating_add(bytes);
++        self.last_ack_time = Some(now);
++    }
++
++    pub(crate) fn bytes_acked_this_window(&self) -> u64 {
++        self.total_acked - self.acked_at_last_window
++    }
++
++    #[inline]
++    fn roll_window(&mut self, now: Instant) {
++        self.window_start_time = Some(now);
++        self.window_start_acked = self.total_acked;
++        self.window_first_sent = None;
++        self.window_last_sent = None;
++        self.window_reordered = false;
++    }
++
++    pub(crate) fn end_acks(
+         &mut self,
+         now: Instant,
+-        _sent: Instant,
+-        bytes: u64,
+-        round: u64,
+-        app_limited: bool,
++        current_round: u64,
++        is_draining: bool,
++        high_loss: bool,
++        policer_loss: bool,
++        min_rtt: Duration,
++        srtt: Duration,
++        rtt_var: Duration,
+     ) {
+-        self.prev_total_acked = self.total_acked;
+-        self.total_acked += bytes;
 -        self.prev_acked_time = self.acked_time;
 -        self.acked_time = Some(now);
 -
 -        let prev_sent_time = match self.prev_sent_time {
 -            Some(prev_sent_time) => prev_sent_time,
 -            None => return,
--        };
++        self.acked_at_last_window = self.total_acked;
++        if !min_rtt.is_zero() {
++            self.last_min_rtt = min_rtt;
++        }
++        let Some(win_start) = self.window_start_time else {
++            return;
+         };
 -
 -        let send_rate = match self.sent_time {
 -            Some(sent_time) if sent_time > prev_sent_time => Self::bw_from_delta(
@@ -156,7 +691,19 @@
 -            )
 -            .unwrap_or(0),
 -            _ => u64::MAX, // will take the min of send and ack, so this is just a skip
--        };
++        let ack_dt = now.saturating_duration_since(win_start);
++        // Guard against Wi-Fi/cellular ACK aggregation via send_dt on ordered links;
++        // when significant reordering occurs inside this window, ignore send_dt so a
++        // fast reordered packet jumping ahead never halves the delivery-rate estimate.
++        let send_dt = if self.window_reordered {
++            Duration::ZERO
++        } else {
++            let raw_send_dt = match (self.window_first_sent, self.window_last_sent) {
++                (Some(first), Some(last)) => last.saturating_duration_since(first),
++                _ => Duration::ZERO,
++            };
++            raw_send_dt.min(ack_dt.saturating_mul(2))
+         };
 -
 -        let ack_rate = match self.prev_acked_time {
 -            Some(prev_acked_time) => Self::bw_from_delta(
@@ -165,46 +712,6 @@
 -            )
 -            .unwrap_or(0),
 -            None => 0,
--        };
--
--        let bandwidth = send_rate.min(ack_rate);
--        if !app_limited && self.max_filter.get() < bandwidth {
--            self.max_filter.update_max(round, bandwidth);
--        }
-+        self.last_ack_time = Some(now);
-     }
- 
-     pub(crate) fn bytes_acked_this_window(&self) -> u64 {
-         self.total_acked - self.acked_at_last_window
-     }
- 
--    pub(crate) fn end_acks(&mut self, _current_round: u64, _app_limited: bool) {
-+    pub(crate) fn end_acks(
-+        &mut self,
-+        now: Instant,
-+        current_round: u64,
-+        _app_limited: bool,
-+        is_draining: bool,
-+        high_loss: bool,
-+        policer_loss: bool,
-+        min_rtt: Duration,
-+        srtt: Duration,
-+    ) {
-         self.acked_at_last_window = self.total_acked;
-+        if !min_rtt.is_zero() {
-+            self.last_min_rtt = min_rtt;
-+        }
-+        let Some(win_start) = self.window_start_time else {
-+            return;
-+        };
-+        let ack_dt = now.saturating_duration_since(win_start);
-+        let raw_send_dt = match (self.window_first_sent, self.window_last_sent) {
-+            (Some(first), Some(last)) => last.saturating_duration_since(first),
-+            _ => Duration::ZERO,
-+        };
-+        // Bound send_dt <= 2*ack_dt so even if the first ACK of a window is a late
-+        // reordered packet from an earlier RTT, it cannot collapse the bandwidth sample.
-+        let send_dt = raw_send_dt.min(ack_dt.saturating_mul(2));
 +        let interval = ack_dt.max(send_dt);
 +        let delivered = self.total_acked.saturating_sub(self.window_start_acked);
 +        if delivered == 0 {
@@ -215,7 +722,20 @@
 +            (min_rtt / 2).clamp(Duration::from_millis(20), Duration::from_millis(150))
 +        } else {
 +            Duration::from_millis(40)
-+        };
+         };
+-
+-        let bandwidth = send_rate.min(ack_rate);
+-        if !app_limited && self.max_filter.get() < bandwidth {
+-            self.max_filter.update_max(round, bandwidth);
+-        }
+-    }
+-
+-    pub(crate) fn bytes_acked_this_window(&self) -> u64 {
+-        self.total_acked - self.acked_at_last_window
+-    }
+-
+-    pub(crate) fn end_acks(&mut self, _current_round: u64, _app_limited: bool) {
+-        self.acked_at_last_window = self.total_acked;
 +        let bootstrap = self.max_filter.get() == 0
 +            && delivered >= 32 * 1024
 +            && interval >= Duration::from_millis(5);
@@ -225,18 +745,14 @@
 +
 +        if let Some(bandwidth) = Self::bw_from_delta(delivered, interval) {
 +            let cur_max = self.max_filter.get();
-+            // Ignore tiny heartbeat/handshake packets (<16 KiB) when seeding an empty filter
-+            // so warmup pings never throttle Startup flight 1 down to 2 Mbps.
 +            if cur_max == 0 && delivered < 16 * 1024 {
-+                self.window_start_time = Some(now);
-+                self.window_start_acked = self.total_acked;
-+                self.window_first_sent = None;
-+                self.window_last_sent = None;
++                self.roll_window(now);
 +                return;
 +            }
-+            // Fast step-down convergence: only on genuine clean-link bufferbloat
-+            // (>100% RTT inflation AND <2% loss) with sustained <75% delivered rate
-+            // so jittery 5-15% random-loss cellular links never false-reset max_filter.
++
++            let bloat_delta = adaptive_bloat_delta(min_rtt, rtt_var);
++            let queue_inflated = !min_rtt.is_zero() && srtt > min_rtt + bloat_delta;
++
 +            let severe_bloat = !min_rtt.is_zero()
 +                && srtt > min_rtt.saturating_mul(2)
 +                && !high_loss;
@@ -246,37 +762,24 @@
 +                    self.max_filter.reset();
 +                    self.max_filter.update_max(current_round, bandwidth);
 +                    self.high_bloat_low_bw_strikes = 0;
-+                    self.window_start_time = Some(now);
-+                    self.window_start_acked = self.total_acked;
-+                    self.window_first_sent = None;
-+                    self.window_last_sent = None;
++                    self.roll_window(now);
 +                    return;
 +                }
 +            } else {
 +                self.high_bloat_low_bw_strikes = 0;
 +            }
 +
-+            // Only decay max_filter downward when standing queue clearly exceeds cellular
-+            // jitter noise (+60% AND >=+150ms over min_rtt) or hard >25% policer loss.
-+            // On an empty-queue 5-15% random-loss link with ±30-40ms jitter (where min_rtt
-+            // sits 40ms below mean RTT), srtt stays below this threshold, completely
-+            // eliminating the (1-loss)^k throughput death spiral.
-+            let bloat_delta = (min_rtt.saturating_mul(3) / 5).max(Duration::from_millis(150));
-+            let queue_inflated = !min_rtt.is_zero() && srtt > min_rtt + bloat_delta;
 +            let allow_downward = (!is_draining && (queue_inflated || policer_loss))
 +                && delivered >= 32 * 1024;
 +            if bandwidth > cur_max || allow_downward {
 +                self.max_filter.update_max(current_round, bandwidth);
 +            }
 +        }
-+        self.window_start_time = Some(now);
-+        self.window_start_acked = self.total_acked;
-+        self.window_first_sent = None;
-+        self.window_last_sent = None;
++        self.roll_window(now);
      }
  
      pub(crate) fn get_estimate(&self) -> u64 {
-@@ -84,8 +178,8 @@
+@@ -84,8 +184,8 @@
          if window_duration_ns == 0 {
              return None;
          }
@@ -289,92 +792,206 @@
  }
 --- a/src/congestion/bbr/mod.rs
 +++ b/src/congestion/bbr/mod.rs
-@@ -56,6 +56,11 @@
+@@ -6,7 +6,7 @@
+ use rand_pcg::Pcg32;
+ 
+ use crate::congestion::ControllerMetrics;
+-use crate::congestion::bbr::bw_estimation::BandwidthEstimation;
++use crate::congestion::bbr::bw_estimation::{adaptive_bloat_delta, BandwidthEstimation};
+ use crate::congestion::bbr::min_max::MinMax;
+ use crate::connection::RttEstimator;
+ use crate::{Duration, Instant};
+@@ -16,12 +16,23 @@
+ mod bw_estimation;
+ mod min_max;
+ 
+-/// Experimental! Use at your own risk.
+-///
+-/// Aims for reduced buffer bloat and improved performance over high bandwidth-delay product networks.
+-/// Based on google's quiche implementation <https://source.chromium.org/chromium/chromium/src/+/master:net/third_party/quiche/src/quic/core/congestion_control/bbr_sender.cc>
+-/// of BBR <https://datatracker.ietf.org/doc/html/draft-cardwell-iccrg-bbr-congestion-control>.
+-/// More discussion and links at <https://groups.google.com/g/bbr-dev>.
++const GAIN_UNIT: u64 = 256;
++const STARTUP_PACING_GAIN: u64 = 739; // 2.885 * 256
++const CWND_GAIN: u64 = 512; // 2.0 * 256
++const DRAIN_GAIN: u64 = 192; // 0.75 * 256
++const FAST_UP_GAIN: u64 = 384; // 1.50 * 256
++// 5-RTT ProbeBw cycle [1.25, 0.75, 1.0, 1.0, 1.0]: paired with Pacer 1.136x slack,
++// 0.75 * 1.136 = 0.852 (BBRv3-equivalent smooth drain that cleanly empties standing queue).
++const PACING_GAIN: [u64; 5] = [320, 192, 256, 256, 256];
++
++const K_ROUND_TRIPS_WITHOUT_GROWTH_BEFORE_EXITING_STARTUP: u8 = 3;
++const K_MAX_INITIAL_CONGESTION_WINDOW: u64 = 200;
++const PROBE_RTT_BASED_ON_BDP: bool = true;
++const DRAIN_TO_TARGET: bool = true;
++
++/// High-loss resilient BBR congestion controller with rate-based pacing, pure u128 fixed-point
++/// hot-path arithmetic, adaptive jitter-aware bloat detection, outlier-proof smoothed min_rtt
++/// tracking, and ECN congestion response.
+ #[derive(Debug, Clone)]
+ pub struct Bbr {
+     config: Arc<BbrConfig>,
+@@ -30,14 +41,12 @@
+     acked_bytes: u64,
+     mode: Mode,
+     loss_state: LossState,
++    batch_ecn: bool,
+     recovery_state: RecoveryState,
+     recovery_window: u64,
+     is_at_full_bandwidth: bool,
+-    pacing_gain: f32,
+-    high_gain: f32,
+-    drain_gain: f32,
+-    cwnd_gain: f32,
+-    high_cwnd_gain: f32,
++    pacing_gain: u64,
++    cwnd_gain: u64,
+     last_cycle_start: Option<Instant>,
+     current_cycle_offset: u8,
+     init_cwnd: u64,
+@@ -46,6 +55,8 @@
+     exit_probe_rtt_at: Option<Instant>,
+     probe_rtt_last_started_at: Option<Instant>,
+     min_rtt: Duration,
++    last_rtt: Duration,
++    rtt_var: Duration,
+     exiting_quiescence: bool,
+     pacing_rate: u64,
+     max_acked_packet_number: u64,
+@@ -56,12 +67,15 @@
      round_count: u64,
      bw_at_last_round: u64,
      round_wo_bw_gain: u64,
 +    round_acked_bytes: u64,
 +    round_lost_bytes: u64,
-+    last_rtt: Duration,
 +    probe_up_bw: u64,
 +    probe_up_rounds: u8,
      ack_aggregation: AckAggregationState,
      random_number_generator: Pcg32,
  }
-@@ -76,9 +81,9 @@
+ 
+ impl Bbr {
+-    /// Construct a state using the given `config` and current time `now`
+     pub fn new(config: Arc<BbrConfig>, current_mtu: u16) -> Self {
+         let initial_window = config.initial_window;
+         Self {
+@@ -71,14 +85,12 @@
+             acked_bytes: 0,
+             mode: Mode::Startup,
+             loss_state: Default::default(),
++            batch_ecn: false,
+             recovery_state: RecoveryState::NotInRecovery,
+             recovery_window: 0,
              is_at_full_bandwidth: false,
-             pacing_gain: K_DEFAULT_HIGH_GAIN,
-             high_gain: K_DEFAULT_HIGH_GAIN,
+-            pacing_gain: K_DEFAULT_HIGH_GAIN,
+-            high_gain: K_DEFAULT_HIGH_GAIN,
 -            drain_gain: 1.0 / K_DEFAULT_HIGH_GAIN,
 -            cwnd_gain: K_DEFAULT_HIGH_GAIN,
 -            high_cwnd_gain: K_DEFAULT_HIGH_GAIN,
-+            drain_gain: K_BBRV3_DRAIN_GAIN,
-+            cwnd_gain: K_DERIVED_HIGH_CWNDGAIN,
-+            high_cwnd_gain: K_DERIVED_HIGH_CWNDGAIN,
++            pacing_gain: STARTUP_PACING_GAIN,
++            cwnd_gain: CWND_GAIN,
              last_cycle_start: None,
              current_cycle_offset: 0,
              init_cwnd: initial_window,
-@@ -97,6 +102,11 @@
+@@ -86,7 +98,9 @@
+             prev_in_flight_count: 0,
+             exit_probe_rtt_at: None,
+             probe_rtt_last_started_at: None,
+-            min_rtt: Default::default(),
++            min_rtt: Duration::ZERO,
++            last_rtt: Duration::ZERO,
++            rtt_var: Duration::ZERO,
+             exiting_quiescence: false,
+             pacing_rate: 0,
+             max_acked_packet_number: 0,
+@@ -97,6 +111,10 @@
              round_count: 0,
              bw_at_last_round: 0,
              round_wo_bw_gain: 0,
 +            round_acked_bytes: 0,
 +            round_lost_bytes: 0,
-+            last_rtt: Duration::ZERO,
 +            probe_up_bw: 0,
 +            probe_up_rounds: 0,
              ack_aggregation: AckAggregationState::default(),
              random_number_generator: Pcg32::from_rng(&mut rand::rng()),
          }
-@@ -123,16 +133,20 @@
+@@ -104,51 +122,41 @@
+ 
+     fn enter_startup_mode(&mut self) {
+         self.mode = Mode::Startup;
+-        self.pacing_gain = self.high_gain;
+-        self.cwnd_gain = self.high_cwnd_gain;
++        self.pacing_gain = STARTUP_PACING_GAIN;
++        self.cwnd_gain = CWND_GAIN;
+     }
+ 
+     fn enter_probe_bandwidth_mode(&mut self, now: Instant) {
+         self.mode = Mode::ProbeBw;
+-        self.cwnd_gain = K_DERIVED_HIGH_CWNDGAIN;
++        self.cwnd_gain = CWND_GAIN;
+         self.last_cycle_start = Some(now);
+-        // Pick a random offset for the gain cycle out of {0, 2..7} range. 1 is
+-        // excluded because in that case increased gain and decreased gain would not
+-        // follow each other.
+         let mut rand_index = self
+             .random_number_generator
+-            .random_range(0..K_PACING_GAIN.len() as u8 - 1);
++            .random_range(0..PACING_GAIN.len() as u8 - 1);
+         if rand_index >= 1 {
+             rand_index += 1;
          }
          self.current_cycle_offset = rand_index;
-         self.pacing_gain = K_PACING_GAIN[rand_index as usize];
+-        self.pacing_gain = K_PACING_GAIN[rand_index as usize];
 -    }
 -
 -    fn update_recovery_state(&mut self, is_round_start: bool) {
 -        // Exit recovery when there are no losses for a round.
 -        if self.loss_state.has_losses() {
++        self.pacing_gain = PACING_GAIN[rand_index as usize];
 +        self.probe_up_bw = self.max_bandwidth.get_estimate();
 +        self.probe_up_rounds = 0;
 +    }
 +
-+    fn update_recovery_state(&mut self, is_round_start: bool, high_loss: bool) {
-+        // BBRv3 2% loss gate: ignore isolated random cellular packet drops (<2%)
-+        // so micro-loss never chokes throughput in permanent Conservation, while
-+        // genuine congestion or shallow QoS overflow (>2%) still engages recovery.
-+        if high_loss {
++    fn update_recovery_state(&mut self, is_round_start: bool, congestive: bool) {
++        if congestive {
              self.end_recovery_at_packet_number = self.max_sent_packet_number;
          }
          match self.recovery_state {
 -            // Enter conservation on the first loss.
 -            RecoveryState::NotInRecovery if self.loss_state.has_losses() => {
-+            // Enter conservation on sustained/high loss.
-+            RecoveryState::NotInRecovery if high_loss => {
++            RecoveryState::NotInRecovery if congestive => {
                  self.recovery_state = RecoveryState::Conservation;
-                 // This will cause the |recovery_window| to be set to the
-                 // correct value in CalculateRecoveryWindow().
-@@ -146,7 +160,7 @@
+-                // This will cause the |recovery_window| to be set to the
+-                // correct value in CalculateRecoveryWindow().
+                 self.recovery_window = 0;
+-                // Since the conservation phase is meant to be lasting for a whole
+-                // round, extend the current round as if it were started right now.
+                 self.current_round_trip_end_packet_number = self.max_sent_packet_number;
+             }
+             RecoveryState::Growth | RecoveryState::Conservation => {
+                 if self.recovery_state == RecoveryState::Conservation && is_round_start {
                      self.recovery_state = RecoveryState::Growth;
                  }
-                 // Exit recovery if appropriate.
+-                // Exit recovery if appropriate.
 -                if !self.loss_state.has_losses()
-+                if !high_loss
-                     && self.max_acked_packet_number > self.end_recovery_at_packet_number
-                 {
+-                    && self.max_acked_packet_number > self.end_recovery_at_packet_number
+-                {
++                if !congestive && self.max_acked_packet_number > self.end_recovery_at_packet_number {
                      self.recovery_state = RecoveryState::NotInRecovery;
-@@ -156,29 +170,44 @@
+                 }
+             }
+@@ -156,66 +164,89 @@
          }
      }
  
 -    fn update_gain_cycle_phase(&mut self, now: Instant, in_flight: u64) {
 -        // In most cases, the cycle is advanced after an RTT passes.
 -        let mut should_advance_gain_cycling = self
-+    fn update_gain_cycle_phase(&mut self, now: Instant, in_flight: u64, high_loss: bool) {
-+        let elapsed_one_rtt = self
++    fn update_gain_cycle_phase(&mut self, now: Instant, in_flight: u64, congestive: bool) {
++        let elapsed = self
              .last_cycle_start
-             .map(|last_cycle_start| now.duration_since(last_cycle_start) > self.min_rtt)
-             .unwrap_or(false);
+-            .map(|last_cycle_start| now.duration_since(last_cycle_start) > self.min_rtt)
+-            .unwrap_or(false);
 -        // If the pacing gain is above 1.0, the connection is trying to probe the
 -        // bandwidth by increasing the number of bytes in flight to at least
 -        // pacing_gain * BDP.  Make sure that it actually reaches the target, as
@@ -382,16 +999,33 @@
 -        // hold that much.
 -        if self.pacing_gain > 1.0
 -            && !self.loss_state.has_losses()
+-            && self.prev_in_flight_count < self.get_target_cwnd(self.pacing_gain)
+-        {
+-            should_advance_gain_cycling = false;
+-        }
+-
+-        // If pacing gain is below 1.0, the connection is trying to drain the extra
+-        // queue which could have been incurred by probing prior to it.  If the
+-        // number of bytes in flight falls down to the estimated BDP value earlier,
+-        // conclude that the queue has been successfully drained and exit this cycle
+-        // early.
+-        if self.pacing_gain < 1.0 && in_flight <= self.get_target_cwnd(1.0) {
+-            should_advance_gain_cycling = true;
+-        }
+-
+-        if should_advance_gain_cycling {
+-            self.current_cycle_offset = (self.current_cycle_offset + 1) % K_PACING_GAIN.len() as u8;
++            .map(|t| now.saturating_duration_since(t))
++            .unwrap_or(Duration::ZERO);
++        let elapsed_one_rtt = !self.min_rtt.is_zero() && elapsed > self.min_rtt;
 +
-+        // BBRv3 ProbeBw:UP exponential bandwidth ramp:
-+        // If a 1-RTT upward probe cleanly expanded delivery rate (>=15% gain) with flat
-+        // RTT (<16% queue) and <2% loss, stay in UP and escalate pacing_gain to 1.5x so
-+        // bandwidth step-ups (e.g. 35M -> 250M) saturate in ~1-1.5s instead of 10s;
-+        // otherwise transition straight to 0.75x drain.
-+        if self.pacing_gain > 1.0 && elapsed_one_rtt && !high_loss {
++        if self.pacing_gain > GAIN_UNIT && elapsed_one_rtt && !congestive {
 +            let cur_bw = self.max_bandwidth.get_estimate();
++            let flat_guard = (self.min_rtt / 5)
++                .max(self.rtt_var.saturating_mul(2))
++                .max(Duration::from_millis(20));
 +            let queue_flat = self.min_rtt.is_zero()
-+                || self.last_rtt <= self.min_rtt + (self.min_rtt / 6);
++                || self.last_rtt <= self.min_rtt.saturating_add(flat_guard);
 +            if queue_flat
 +                && self.probe_up_rounds < 8
 +                && cur_bw >= self.probe_up_bw.saturating_mul(110) / 100
@@ -399,43 +1033,48 @@
 +                self.probe_up_bw = cur_bw;
 +                self.probe_up_rounds += 1;
 +                self.last_cycle_start = Some(now);
-+                self.pacing_gain = K_BBRV3_FAST_UP_GAIN;
++                self.pacing_gain = FAST_UP_GAIN;
 +                return;
 +            }
 +        }
 +
-+        let mut should_advance_gain_cycling = elapsed_one_rtt;
-+        if self.pacing_gain > 1.0 && high_loss {
-+            // Immediate drain when upward probe encounters >2% congestion/QoS loss.
-+            should_advance_gain_cycling = true;
-+        } else if self.pacing_gain > 1.0
-+            && !high_loss
-             && self.prev_in_flight_count < self.get_target_cwnd(self.pacing_gain)
-         {
-             should_advance_gain_cycling = false;
-         }
- 
--        // If pacing gain is below 1.0, the connection is trying to drain the extra
--        // queue which could have been incurred by probing prior to it.  If the
--        // number of bytes in flight falls down to the estimated BDP value earlier,
--        // conclude that the queue has been successfully drained and exit this cycle
--        // early.
-         if self.pacing_gain < 1.0 && in_flight <= self.get_target_cwnd(1.0) {
-             should_advance_gain_cycling = true;
-         }
-@@ -186,8 +215,6 @@
-         if should_advance_gain_cycling {
-             self.current_cycle_offset = (self.current_cycle_offset + 1) % K_PACING_GAIN.len() as u8;
++        let mut should_advance = elapsed_one_rtt;
++        if self.pacing_gain > GAIN_UNIT && congestive {
++            should_advance = true;
++        } else if self.pacing_gain > GAIN_UNIT && !congestive {
++            // Guarantee at least 1.5 RTT in clean ProbeUP so a full `min_rtt/2` delivery
++            // window of ProbeUP-paced packets always completes before exiting into Drain.
++            let min_probe_dur = self.min_rtt.saturating_add(self.min_rtt / 2);
++            if elapsed < min_probe_dur
++                || (self.prev_in_flight_count < self.get_target_cwnd(self.pacing_gain)
++                    && elapsed < self.min_rtt.saturating_mul(2))
++            {
++                should_advance = false;
++            }
++        }
++
++        if self.pacing_gain < GAIN_UNIT && in_flight <= self.get_target_cwnd(GAIN_UNIT) {
++            should_advance = true;
++        }
++
++        if should_advance {
++            self.current_cycle_offset =
++                (self.current_cycle_offset + 1) % PACING_GAIN.len() as u8;
              self.last_cycle_start = Some(now);
 -            // Stay in low gain mode until the target BDP is hit.  Low gain mode
 -            // will be exited immediately when the target BDP is achieved.
              if DRAIN_TO_TARGET
-                 && self.pacing_gain < 1.0
-                 && (K_PACING_GAIN[self.current_cycle_offset as usize] - 1.0).abs() < f32::EPSILON
-@@ -196,6 +223,10 @@
+-                && self.pacing_gain < 1.0
+-                && (K_PACING_GAIN[self.current_cycle_offset as usize] - 1.0).abs() < f32::EPSILON
+-                && in_flight > self.get_target_cwnd(1.0)
++                && self.pacing_gain < GAIN_UNIT
++                && PACING_GAIN[self.current_cycle_offset as usize] == GAIN_UNIT
++                && in_flight > self.get_target_cwnd(GAIN_UNIT)
+             {
                  return;
              }
-             self.pacing_gain = K_PACING_GAIN[self.current_cycle_offset as usize];
+-            self.pacing_gain = K_PACING_GAIN[self.current_cycle_offset as usize];
++            self.pacing_gain = PACING_GAIN[self.current_cycle_offset as usize];
 +            if self.current_cycle_offset == 0 {
 +                self.probe_up_bw = self.max_bandwidth.get_estimate();
 +                self.probe_up_rounds = 0;
@@ -443,7 +1082,111 @@
          }
      }
  
-@@ -292,17 +323,16 @@
+     fn maybe_exit_startup_or_drain(&mut self, now: Instant, in_flight: u64) {
+         if self.mode == Mode::Startup && self.is_at_full_bandwidth {
+             self.mode = Mode::Drain;
+-            self.pacing_gain = self.drain_gain;
+-            self.cwnd_gain = self.high_cwnd_gain;
+-        }
+-        if self.mode == Mode::Drain && in_flight <= self.get_target_cwnd(1.0) {
++            self.pacing_gain = DRAIN_GAIN;
++            self.cwnd_gain = CWND_GAIN;
++        }
++        if self.mode == Mode::Drain && in_flight <= self.get_target_cwnd(GAIN_UNIT) {
+             self.enter_probe_bandwidth_mode(now);
+         }
+     }
+ 
+     fn is_min_rtt_expired(&self, now: Instant, app_limited: bool) -> bool {
++        // Return false when probe_rtt_last_started_at is None so new connections never
++        // stall Startup on flight 1 with an immediate ProbeRtt.
+         !app_limited
+             && self
+                 .probe_rtt_last_started_at
+                 .map(|last| now.saturating_duration_since(last) > Duration::from_secs(10))
+-                .unwrap_or(true)
++                .unwrap_or(false)
+     }
+ 
+     fn maybe_enter_or_exit_probe_rtt(
+@@ -228,9 +259,7 @@
+         let min_rtt_expired = self.is_min_rtt_expired(now, app_limited);
+         if min_rtt_expired && !self.exiting_quiescence && self.mode != Mode::ProbeRtt {
+             self.mode = Mode::ProbeRtt;
+-            self.pacing_gain = 1.0;
+-            // Do not decide on the time to exit ProbeRtt until the
+-            // |bytes_in_flight| is at the target small value.
++            self.pacing_gain = GAIN_UNIT;
+             self.exit_probe_rtt_at = None;
+             self.probe_rtt_last_started_at = Some(now);
+         }
+@@ -238,16 +267,17 @@
+         if self.mode == Mode::ProbeRtt {
+             match self.exit_probe_rtt_at {
+                 None => {
+-                    // If the window has reached the appropriate size, schedule exiting
+-                    // ProbeRtt.  The CWND during ProbeRtt is
+-                    // kMinimumCongestionWindow, but we allow an extra packet since QUIC
+-                    // checks CWND before sending a packet.
+                     if bytes_in_flight < self.get_probe_rtt_cwnd() + self.current_mtu {
+                         const K_PROBE_RTT_TIME: Duration = Duration::from_millis(200);
+                         self.exit_probe_rtt_at = Some(now + K_PROBE_RTT_TIME);
+                     }
+                 }
+                 Some(exit_time) if is_round_start && now >= exit_time => {
++                    // Refresh min_rtt AFTER ProbeRtt has drained the queue to 0.75 BDP,
++                    // never before draining.
++                    if !self.last_rtt.is_zero() {
++                        self.min_rtt = self.last_rtt;
++                    }
+                     if !self.is_at_full_bandwidth {
+                         self.enter_startup_mode();
+                     } else {
+@@ -261,22 +291,20 @@
+         self.exiting_quiescence = false;
+     }
+ 
+-    fn get_target_cwnd(&self, gain: f32) -> u64 {
++    #[inline]
++    fn get_target_cwnd(&self, gain: u64) -> u64 {
+         let bw = self.max_bandwidth.get_estimate();
+-        let bdp = self.min_rtt.as_micros() as u64 * bw;
+-        let bdpf = bdp as f64;
+-        let cwnd = ((gain as f64 * bdpf) / 1_000_000f64) as u64;
+-        // BDP estimate will be zero if no bandwidth samples are available yet.
+-        if cwnd == 0 {
++        if bw == 0 || self.min_rtt.is_zero() {
+             return self.init_cwnd;
+         }
+-        cwnd.max(self.min_cwnd)
++        let cwnd = ((bw as u128) * self.min_rtt.as_nanos() * (gain as u128))
++            / (1_000_000_000u128 * GAIN_UNIT as u128);
++        (cwnd as u64).max(self.min_cwnd)
+     }
+ 
+     fn get_probe_rtt_cwnd(&self) -> u64 {
+-        const K_MODERATE_PROBE_RTT_MULTIPLIER: f32 = 0.75;
+         if PROBE_RTT_BASED_ON_BDP {
+-            return self.get_target_cwnd(K_MODERATE_PROBE_RTT_MULTIPLIER);
++            return self.get_target_cwnd(192); // 0.75 * BDP
+         }
+         self.min_cwnd
+     }
+@@ -284,25 +312,27 @@
+     fn calculate_pacing_rate(&mut self) {
+         let bw = self.max_bandwidth.get_estimate();
+         if bw == 0 {
++            if !self.min_rtt.is_zero() {
++                if let Some(init_rate) = BandwidthEstimation::bw_from_delta(self.init_cwnd, self.min_rtt) {
++                    self.pacing_rate = self.pacing_rate.max(init_rate);
++                }
++            }
+             return;
+         }
+-        let target_rate = (bw as f64 * self.pacing_gain as f64) as u64;
++        let target_rate = ((bw as u128 * self.pacing_gain as u128) / GAIN_UNIT as u128) as u64;
+         if self.is_at_full_bandwidth {
+             self.pacing_rate = target_rate;
              return;
          }
  
@@ -458,9 +1201,7 @@
 -        // Do not decrease the pacing rate during startup.
 -        if self.pacing_rate < target_rate {
 -            self.pacing_rate = target_rate;
-+        // During Startup, floor pacing_rate at init_cwnd / min_rtt (e.g. 1 MiB / 280ms ~ 30M)
-+        // so low-rate handshake/heartbeat samples never throttle cold-start flight 1.
-+        let init_rate = if self.min_rtt.as_nanos() != 0 {
++        let init_rate = if !self.min_rtt.is_zero() {
 +            BandwidthEstimation::bw_from_delta(self.init_cwnd, self.min_rtt).unwrap_or(0)
 +        } else {
 +            0
@@ -471,52 +1212,151 @@
          }
      }
  
-@@ -324,10 +354,10 @@
-         // time.
+@@ -312,89 +342,66 @@
+         }
+         let mut target_window = self.get_target_cwnd(self.cwnd_gain);
          if self.is_at_full_bandwidth {
-             self.cwnd = target_window.min(self.cwnd + bytes_acked);
+-            // Add the max recently measured ack aggregation to CWND.
+-            target_window += self.ack_aggregation.max_ack_height.get();
++            target_window = target_window.saturating_add(self.ack_aggregation.max_ack_height.get());
+         } else {
+-            // Add the most recent excess acked.  Because CWND never decreases in
+-            // STARTUP, this will automatically create a very localized max filter.
+-            target_window += excess_acked;
+-        }
+-        // Instead of immediately setting the target CWND as the new one, BBR grows
+-        // the CWND towards |target_window| by only increasing it |bytes_acked| at a
+-        // time.
++            target_window = target_window.saturating_add(excess_acked);
++        }
+         if self.is_at_full_bandwidth {
+-            self.cwnd = target_window.min(self.cwnd + bytes_acked);
 -        } else if (self.cwnd_gain < target_window as f32) || (self.acked_bytes < self.init_cwnd) {
 -            // If the connection is not yet out of startup phase, do not decrease
 -            // the window.
 -            self.cwnd += bytes_acked;
-+        } else if (self.cwnd < target_window) || (self.acked_bytes < self.init_cwnd) {
-+            // Fix upstream quinn-proto typo (`self.cwnd_gain < target_window` was always true,
-+            // causing Startup cwnd to explode past stream_receive_window into permanent Startup).
-+            self.cwnd = target_window.min(self.cwnd + bytes_acked).max(self.cwnd);
+-        }
+-
+-        // Enforce the limits on the congestion window.
+-        if self.cwnd < self.min_cwnd {
+-            self.cwnd = self.min_cwnd;
+-        }
++            self.cwnd = target_window.min(self.cwnd.saturating_add(bytes_acked));
++        } else if self.cwnd < target_window || self.acked_bytes < self.init_cwnd {
++            self.cwnd = target_window
++                .min(self.cwnd.saturating_add(bytes_acked))
++                .max(self.cwnd);
++        }
++        self.cwnd = self.cwnd.max(self.min_cwnd);
+     }
+ 
+     fn calculate_recovery_window(&mut self, bytes_acked: u64, bytes_lost: u64, in_flight: u64) {
+         if !self.recovery_state.in_recovery() {
+             return;
          }
+-        // Set up the initial recovery window.
+         if self.recovery_window == 0 {
+             self.recovery_window = self.min_cwnd.max(in_flight + bytes_acked);
+             return;
+         }
+-
+-        // Remove losses from the recovery window, while accounting for a potential
+-        // integer underflow.
+-        if self.recovery_window >= bytes_lost {
+-            self.recovery_window -= bytes_lost;
+-        } else {
+-            // k_max_segment_size = current_mtu
+-            self.recovery_window = self.current_mtu;
+-        }
+-        // In CONSERVATION mode, just subtracting losses is sufficient.  In GROWTH,
+-        // release additional |bytes_acked| to achieve a slow-start-like behavior.
++        self.recovery_window = self
++            .recovery_window
++            .saturating_sub(bytes_lost)
++            .max(self.current_mtu);
+         if self.recovery_state == RecoveryState::Growth {
+-            self.recovery_window += bytes_acked;
+-        }
+-
+-        // Sanity checks.  Ensure that we always allow to send at least an MSS or
+-        // |bytes_acked| in response, whichever is larger.
++            self.recovery_window = self.recovery_window.saturating_add(bytes_acked);
++        }
+         self.recovery_window = self
+             .recovery_window
+             .max(in_flight + bytes_acked)
+             .max(self.min_cwnd);
+     }
  
-         // Enforce the limits on the congestion window.
-@@ -370,7 +400,9 @@
- 
-     /// <https://datatracker.ietf.org/doc/html/draft-cardwell-iccrg-bbr-congestion-control#section-4.3.2.2>
+-    /// <https://datatracker.ietf.org/doc/html/draft-cardwell-iccrg-bbr-congestion-control#section-4.3.2.2>
      fn check_if_full_bw_reached(&mut self, app_limited: bool) {
 -        if app_limited {
++        let sat_delta = (self.min_rtt / 4).max(Duration::from_millis(15));
 +        let queue_saturated =
-+            !self.min_rtt.is_zero() && self.last_rtt > self.min_rtt + (self.min_rtt / 4);
++            !self.min_rtt.is_zero() && self.last_rtt > self.min_rtt.saturating_add(sat_delta);
 +        if app_limited && !queue_saturated {
              return;
          }
-         let target = (self.bw_at_last_round as f64 * K_STARTUP_GROWTH_TARGET as f64) as u64;
-@@ -383,9 +415,7 @@
+-        let target = (self.bw_at_last_round as f64 * K_STARTUP_GROWTH_TARGET as f64) as u64;
++        let target = self.bw_at_last_round.saturating_mul(5) / 4; // 1.25x
+         let bw = self.max_bandwidth.get_estimate();
+-        if bw >= target {
++        if bw >= target && bw > 0 {
+             self.bw_at_last_round = bw;
+             self.round_wo_bw_gain = 0;
+             self.ack_aggregation.max_ack_height.reset();
+             return;
          }
- 
-         self.round_wo_bw_gain += 1;
+-
+-        self.round_wo_bw_gain += 1;
 -        if self.round_wo_bw_gain >= K_ROUND_TRIPS_WITHOUT_GROWTH_BEFORE_EXITING_STARTUP as u64
 -            || (self.recovery_state.in_recovery())
 -        {
++        self.round_wo_bw_gain = self.round_wo_bw_gain.saturating_add(1);
 +        if self.round_wo_bw_gain >= K_ROUND_TRIPS_WITHOUT_GROWTH_BEFORE_EXITING_STARTUP as u64 {
              self.is_at_full_bandwidth = true;
          }
      }
-@@ -408,6 +438,7 @@
-         self.max_bandwidth
-             .on_ack(now, sent, bytes, self.round_count, app_limited);
-         self.acked_bytes += bytes;
-+        self.last_rtt = rtt.get();
-         if self.is_min_rtt_expired(now, app_limited) || self.min_rtt > rtt.min() {
-             self.min_rtt = rtt.min();
+ }
+ 
+ impl Controller for Bbr {
+-    fn on_sent(&mut self, now: Instant, bytes: u64, last_packet_number: u64) {
++    fn on_sent(&mut self, _now: Instant, _bytes: u64, last_packet_number: u64) {
+         self.max_sent_packet_number = last_packet_number;
+-        self.max_bandwidth.on_sent(now, bytes);
+     }
+ 
+     fn on_ack(
+@@ -402,14 +409,22 @@
+         now: Instant,
+         sent: Instant,
+         bytes: u64,
+-        app_limited: bool,
++        _app_limited: bool,
+         rtt: &RttEstimator,
+     ) {
+-        self.max_bandwidth
+-            .on_ack(now, sent, bytes, self.round_count, app_limited);
+-        self.acked_bytes += bytes;
+-        if self.is_min_rtt_expired(now, app_limited) || self.min_rtt > rtt.min() {
+-            self.min_rtt = rtt.min();
++        self.max_bandwidth.on_ack(now, sent, bytes);
++        self.acked_bytes = self.acked_bytes.saturating_add(bytes);
++        let srtt = rtt.get();
++        self.last_rtt = srtt;
++        self.rtt_var = rtt.var();
++        if self.probe_rtt_last_started_at.is_none() {
++            self.probe_rtt_last_started_at = Some(now);
++        }
++        // Track min_rtt from smoothed RTT (EWMA) instead of lifetime single-packet rtt.min()
++        // so a single fast reordered outlier packet cannot permanently poison min_rtt.
++        // Only lower min_rtt here; upward refresh happens at ProbeRtt exit after draining.
++        if self.min_rtt.is_zero() || srtt < self.min_rtt {
++            self.min_rtt = srtt;
          }
-@@ -427,7 +458,6 @@
+     }
+ 
+@@ -427,7 +442,6 @@
              self.round_count,
              self.max_bandwidth.get_estimate(),
          );
@@ -524,49 +1364,53 @@
          if let Some(largest_acked_packet) = largest_packet_num_acked {
              self.max_acked_packet_number = largest_acked_packet;
          }
-@@ -439,13 +469,57 @@
+@@ -438,14 +452,58 @@
+                 self.max_acked_packet_number > self.current_round_trip_end_packet_number;
              if is_round_start {
                  self.current_round_trip_end_packet_number = self.max_sent_packet_number;
-                 self.round_count += 1;
-+                self.round_acked_bytes = 0;
-+                self.round_lost_bytes = 0;
-             }
-         }
+-                self.round_count += 1;
+-            }
+-        }
 -
 -        self.update_recovery_state(is_round_start);
++                self.round_count = self.round_count.saturating_add(1);
++                self.round_acked_bytes = 0;
++                self.round_lost_bytes = 0;
++            }
++        }
 +        self.round_acked_bytes = self.round_acked_bytes.saturating_add(bytes_acked);
 +        self.round_lost_bytes = self
 +            .round_lost_bytes
 +            .saturating_add(self.loss_state.lost_bytes);
++
++        let denom = self.round_acked_bytes.max(self.current_mtu * 10);
 +        let high_loss = self.loss_state.has_losses()
-+            && self.round_lost_bytes.saturating_mul(50)
-+                > self.round_acked_bytes.max(self.current_mtu * 10);
++            && self.round_lost_bytes.saturating_mul(50) > denom;
++        let policer_min_sample = (in_flight / 2).max(self.current_mtu * 40);
 +        let policer_loss = self.loss_state.has_losses()
++            && self.round_acked_bytes.saturating_add(self.round_lost_bytes) >= policer_min_sample
 +            && self.round_lost_bytes.saturating_mul(4)
-+                > self.round_acked_bytes.max(self.current_mtu * 10);
++                > self.round_acked_bytes.max(self.current_mtu * 40);
 +
 +        self.max_bandwidth.end_acks(
 +            now,
 +            self.round_count,
-+            app_limited,
-+            self.pacing_gain < 1.0,
++            self.pacing_gain < GAIN_UNIT,
 +            high_loss,
 +            policer_loss,
 +            self.min_rtt,
 +            self.last_rtt,
++            self.rtt_var,
 +        );
-+        // Distinguish real congestive/shallow-QoS overflow loss (+60% AND >=+150ms RTT
-+        // inflation over min_rtt) from empty-queue jittery 5-15% cellular/ISP random loss.
-+        let bloat_delta = (self.min_rtt.saturating_mul(3) / 5).max(Duration::from_millis(150));
++
++        let bloat_delta = adaptive_bloat_delta(self.min_rtt, self.rtt_var);
 +        let queue_inflated = !self.min_rtt.is_zero() && self.last_rtt > self.min_rtt + bloat_delta;
-+        let congestive_loss = high_loss && queue_inflated;
++        let congestive_loss = self.batch_ecn || (high_loss && queue_inflated);
 +
 +        self.update_recovery_state(is_round_start, congestive_loss);
  
          if self.mode == Mode::ProbeBw {
 -            self.update_gain_cycle_phase(now, in_flight);
-+            // Wakeup fast-probe: when leaving idle into active demand with no congestive loss,
-+            // jump straight to the 1.25x probe phase instead of waiting out cruise RTTs.
 +            if !app_limited
 +                && !congestive_loss
 +                && !self.recovery_state.in_recovery()
@@ -575,7 +1419,7 @@
 +                && self.current_cycle_offset >= 2
 +            {
 +                self.current_cycle_offset = 0;
-+                self.pacing_gain = K_PACING_GAIN[0];
++                self.pacing_gain = PACING_GAIN[0];
 +                self.last_cycle_start = Some(now);
 +                self.probe_up_bw = self.max_bandwidth.get_estimate();
 +                self.probe_up_rounds = 0;
@@ -585,38 +1429,142 @@
          }
  
          if is_round_start && !self.is_at_full_bandwidth {
-@@ -489,6 +563,14 @@
-             return self.cwnd.min(self.recovery_window);
+@@ -453,16 +511,15 @@
          }
+ 
+         self.maybe_exit_startup_or_drain(now, in_flight);
+-
+         self.maybe_enter_or_exit_probe_rtt(now, is_round_start, in_flight, app_limited);
+ 
+-        // After the model is updated, recalculate the pacing rate and congestion window.
+         self.calculate_pacing_rate();
+         self.calculate_cwnd(bytes_acked, excess_acked);
+         self.calculate_recovery_window(bytes_acked, self.loss_state.lost_bytes, in_flight);
+ 
+         self.prev_in_flight_count = in_flight;
+         self.loss_state.reset();
++        self.batch_ecn = false;
+     }
+ 
+     fn on_congestion_event(
+@@ -472,7 +529,11 @@
+         _is_persistent_congestion: bool,
+         lost_bytes: u64,
+     ) {
+-        self.loss_state.lost_bytes += lost_bytes;
++        if lost_bytes == 0 {
++            self.batch_ecn = true;
++        } else {
++            self.loss_state.lost_bytes = self.loss_state.lost_bytes.saturating_add(lost_bytes);
++        }
+     }
+ 
+     fn on_mtu_update(&mut self, new_mtu: u16) {
+@@ -491,6 +552,14 @@
          self.cwnd
-+    }
-+
+     }
+ 
 +    fn pacing_rate(&self) -> Option<u64> {
 +        if self.pacing_rate > 0 {
 +            Some(self.pacing_rate)
 +        } else {
 +            None
 +        }
-     }
- 
++    }
++
      fn metrics(&self) -> ControllerMetrics {
-@@ -636,10 +718,14 @@
+         ControllerMetrics {
+             congestion_window: self.window(),
+@@ -519,9 +588,6 @@
+ }
  
- // The gain used for the STARTUP, equal to 2/ln(2).
- const K_DEFAULT_HIGH_GAIN: f32 = 2.885;
+ impl BbrConfig {
+-    /// Default limit on the amount of outstanding data in bytes.
+-    ///
+-    /// Recommended value: `min(10 * max_datagram_size, max(2 * max_datagram_size, 14720))`
+     pub fn initial_window(&mut self, value: u64) -> &mut Self {
+         self.initial_window = value;
+         self
+@@ -557,26 +623,19 @@
+         round: u64,
+         max_bandwidth: u64,
+     ) -> u64 {
+-        // Compute how many bytes are expected to be delivered, assuming max
+-        // bandwidth is correct.
+-        let expected_bytes_acked = max_bandwidth
++        let expected_bytes_acked = (max_bandwidth as u128
+             * now
+                 .saturating_duration_since(self.aggregation_epoch_start_time.unwrap_or(now))
+-                .as_micros() as u64
+-            / 1_000_000;
+-
+-        // Reset the current aggregation epoch as soon as the ack arrival rate is
+-        // less than or equal to the max bandwidth.
++                .as_micros()
++            / 1_000_000) as u64;
++
+         if self.aggregation_epoch_bytes <= expected_bytes_acked {
+-            // Reset to start measuring a new aggregation epoch.
+             self.aggregation_epoch_bytes = newly_acked_bytes;
+             self.aggregation_epoch_start_time = Some(now);
+             return 0;
+         }
+ 
+-        // Compute how many extra bytes were delivered vs max bandwidth.
+-        // Include the bytes most recently acknowledged to account for stretch acks.
+-        self.aggregation_epoch_bytes += newly_acked_bytes;
++        self.aggregation_epoch_bytes = self.aggregation_epoch_bytes.saturating_add(newly_acked_bytes);
+         let diff = self.aggregation_epoch_bytes - expected_bytes_acked;
+         self.max_ack_height.update_max(round, diff);
+         diff
+@@ -585,27 +644,16 @@
+ 
+ #[derive(Debug, Clone, Copy, Eq, PartialEq)]
+ enum Mode {
+-    // Startup phase of the connection.
+     Startup,
+-    // After achieving the highest possible bandwidth during the startup, lower
+-    // the pacing rate in order to drain the queue.
+     Drain,
+-    // Cruising mode.
+     ProbeBw,
+-    // Temporarily slow down sending in order to empty the buffer and measure
+-    // the real minimum RTT.
+     ProbeRtt,
+ }
+ 
+-// Indicates how the congestion control limits the amount of bytes in flight.
+ #[derive(Debug, Clone, Copy, Eq, PartialEq)]
+ enum RecoveryState {
+-    // Do not limit.
+     NotInRecovery,
+-    // Allow an extra outstanding byte for each byte acknowledged.
+     Conservation,
+-    // Allow two extra outstanding bytes for each byte acknowledged (slow
+-    // start).
+     Growth,
+ }
+ 
+@@ -633,19 +681,3 @@
+ fn calculate_min_window(current_mtu: u64) -> u64 {
+     4 * current_mtu
+ }
+-
+-// The gain used for the STARTUP, equal to 2/ln(2).
+-const K_DEFAULT_HIGH_GAIN: f32 = 2.885;
 -// The newly derived CWND gain for STARTUP, 2.
-+// BBRv3 CWND gain (2.0 in Startup and ProbeBw) paired with true rate-based pacing.
- const K_DERIVED_HIGH_CWNDGAIN: f32 = 2.0;
-+// BBRv3 Drain pacing gain (0.75 avoids the harsh 0.35 post-Startup cliff).
-+const K_BBRV3_DRAIN_GAIN: f32 = 0.75;
-+// Escalated ProbeBw:UP gain when delivery rate grows cleanly with flat RTT and <2% loss.
-+const K_BBRV3_FAST_UP_GAIN: f32 = 1.5;
- // The cycle of gains used during the ProbeBw stage.
+-const K_DERIVED_HIGH_CWNDGAIN: f32 = 2.0;
+-// The cycle of gains used during the ProbeBw stage.
 -const K_PACING_GAIN: [f32; 8] = [1.25, 0.75, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0];
-+const K_PACING_GAIN: [f32; 5] = [1.25, 0.75, 1.0, 1.0, 1.0];
- 
- const K_STARTUP_GROWTH_TARGET: f32 = 1.25;
- const K_ROUND_TRIPS_WITHOUT_GROWTH_BEFORE_EXITING_STARTUP: u8 = 3;
+-
+-const K_STARTUP_GROWTH_TARGET: f32 = 1.25;
+-const K_ROUND_TRIPS_WITHOUT_GROWTH_BEFORE_EXITING_STARTUP: u8 = 3;
+-
+-// Do not allow initial congestion window to be greater than 200 packets.
+-const K_MAX_INITIAL_CONGESTION_WINDOW: u64 = 200;
+-
+-const PROBE_RTT_BASED_ON_BDP: bool = true;
+-const DRAIN_TO_TARGET: bool = true;
 --- a/src/connection/assembler.rs
 +++ b/src/connection/assembler.rs
 @@ -358,7 +358,7 @@
