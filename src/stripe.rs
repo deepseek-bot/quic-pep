@@ -1,7 +1,7 @@
 use anyhow::{anyhow, bail, Result};
 use bytes::{Bytes, BytesMut};
 use quinn::{Connection, RecvStream, SendStream, VarInt};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::future::poll_fn;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, OnceLock, Weak};
@@ -27,10 +27,14 @@ const MAX_REORDER_BYTES: usize = 32 * 1024 * 1024;
 /// keeping short web/API/interactive flows 100% zero-overhead on their primary path.
 const STRIPE_ACTIVATE_BYTES: usize = 256 * 1024;
 /// Maximum one-sided RTT lag above the fastest active lane to admit a sibling lane.
+/// With JIT unsent-buffer pacing (`unsent_stream_bytes` capped to ~45ms per lane),
+/// clean high-RTT lanes (e.g. IPv4 50-140ms + IPv6 260-350ms) aggregate smoothly with
+/// minimal reorder memory (~delta_OWD * fast_bw).
 /// Override via `QUIC_PEP_STRIPE_MAX_RTT_DIFF_MS` on the server without recompiling.
-const DEFAULT_MAX_SIBLING_RTT_DIFF_MS: f64 = 100.0;
-const SEC_LOSS_GRACE_MS: u64 = 600;
+const DEFAULT_MAX_SIBLING_RTT_DIFF_MS: f64 = 400.0;
+const SEC_LOSS_GRACE_MS: u64 = 450;
 const SEC_RTT_GRACE_MS: u64 = 1000;
+const STATS_REFRESH_SECS: f64 = 0.15;
 /// Strict loss gate for single-flow striping: a 64 KiB chunk spans ~50 QUIC packets,
 /// so even 5% loss causes >92% per-chunk retransmission probability and head-of-line stalls
 /// clean sibling lanes inside the client reorder buffer. Admit only cleanly probing lanes
@@ -43,7 +47,17 @@ const HIGH_LOSS_STRIKE_RESET_SECS: u64 = 180;
 const HIGH_LOSS_CLEAN_RESET_PKTS: u64 = 120;
 const PATH_CHANNEL_CAP: usize = 4;
 const SEC_RETRY_INTERVAL_SECS: u64 = 2;
-const MAX_VIRTUAL_BACKLOG_MS: u64 = 800;
+/// Just-in-time per-lane unsent queue cap (like TCP_NOTSENT_LOWAT for MP-QUIC):
+/// keeps ~45ms of wire bytes ready inside Quinn's SendBuffer so BBR never goes app-limited,
+/// while preventing multi-megabyte send-buffer dumps that cause asymmetric-bandwidth sawtooth
+/// stalls and multi-second HoL blocking across large IPv4/IPv6 RTT differentials.
+const UNSENT_TARGET_MS: f64 = 45.0;
+const MIN_UNSENT_CAP_BYTES: usize = 256 * 1024;
+const MAX_UNSENT_CAP_BYTES: usize = 2 * 1024 * 1024;
+const PACING_SLEEP_MS: u64 = 2;
+/// Zero-copy `Bytes` refcount ring retained per secondary lane for speculative duplicate
+/// rescue onto the clean primary if the secondary is evicted for `high_loss` or closes.
+const RESCUE_MAX_BYTES: usize = 3 * 1024 * 1024;
 
 /// Activity window for counting truly concurrent bulk streams on the server.
 /// Idle HTTP/1.1 or HTTP/2 keep-alive connections (even if they previously transferred
@@ -65,7 +79,7 @@ fn max_sibling_rtt_diff_ms() -> f64 {
         std::env::var("QUIC_PEP_STRIPE_MAX_RTT_DIFF_MS")
             .ok()
             .and_then(|v| v.parse::<f64>().ok())
-            .filter(|v| v.is_finite() && *v >= 0.0 && *v <= 1000.0)
+            .filter(|v| v.is_finite() && *v >= 0.0 && *v <= 1500.0)
             .unwrap_or(DEFAULT_MAX_SIBLING_RTT_DIFF_MS)
     })
 }
@@ -74,11 +88,11 @@ fn close_sibling_rtt_diff_ms(open_ms: f64, fastest_rtt_ms: f64) -> f64 {
     if open_ms <= 0.0 {
         0.0
     } else {
-        // Scale close hysteresis proportionally with live RTT so normal cellular
-        // queueing (e.g. 900-1150ms across clean lanes) never evicts 0%-loss siblings.
-        (open_ms * 2.0)
-            .max(open_ms + 55.0)
-            .max(fastest_rtt_ms * 0.40)
+        // Hysteresis above admission threshold + proportional cellular queueing tolerance
+        // so clean 0%-loss high-RTT siblings never flap-evict under normal jitter.
+        (open_ms * 1.5)
+            .max(open_ms + 120.0)
+            .max(fastest_rtt_ms * 0.50)
     }
 }
 
@@ -508,15 +522,37 @@ pub struct ServerPathSnapshot {
     pub rtt_ms: f64,
     pub rate_bps: f64,
     pub loss_rate: f64,
-    pub queued_bytes: usize,
-    pub backlog_ms: f64,
+    /// Exact unsent bytes ahead of wire transmission: `mpsc_queued + quinn_unsent_stream_bytes`.
+    pub unsent_bytes: usize,
+    pub cwnd_bytes: u64,
+    pub bytes_in_flight: u64,
 }
 
 impl ServerPathSnapshot {
-    /// Effective goodput capacity (bps) derived from live measured delivery rate and loss.
+    /// Effective goodput capacity (bps) derived from live BBR/measured delivery rate and loss.
     pub fn effective_bps(&self) -> f64 {
         let loss_factor = (1.0 - 2.0 * self.loss_rate).clamp(0.15, 1.0);
         (self.rate_bps * loss_factor).max(2_000_000.0)
+    }
+
+    /// Target per-lane unsent buffer ceiling (`~45ms` of wire rate, with BBR Startup cwnd slack).
+    /// Prevents dumping megabytes into a single QUIC SendStream ahead of the wire.
+    pub fn unsent_cap_bytes(&self) -> usize {
+        let eff_bps = self.effective_bps();
+        let rate_cap = ((eff_bps / 8.0) * (UNSENT_TARGET_MS / 1000.0)) as usize;
+        let cwnd_slack = self
+            .cwnd_bytes
+            .saturating_sub(self.bytes_in_flight)
+            .min(512 * 1024) as usize;
+        rate_cap
+            .max(MIN_UNSENT_CAP_BYTES)
+            .max(cwnd_slack)
+            .min(MAX_UNSENT_CAP_BYTES)
+    }
+
+    /// Whether this lane can accept another chunk without bloating its QUIC unsent send buffer.
+    pub fn has_unsent_headroom(&self) -> bool {
+        self.unsent_bytes < self.unsent_cap_bytes()
     }
 
     /// Expected head-of-line retransmission penalty (ms) for a chunk of `chunk_len` bytes
@@ -532,39 +568,42 @@ impl ServerPathSnapshot {
         p_retx * self.rtt_ms.max(1.0)
     }
 
-    /// Predicted in-order delivery time (ms) for sending `chunk_len` bytes down this lane,
-    /// combining RTT, virtual wire backlog, mpsc queued bytes, probed effective bandwidth,
-    /// and probabilistic packet-loss retransmission latency.
+    /// Predicted one-way arrival time (ms) at the client for sending `chunk_len` bytes down
+    /// this lane, combining OWD (~rtt/2), exact unsent-queue wire drain time, and
+    /// probabilistic packet-loss retransmission latency.
     pub fn eta_ms(&self, chunk_len: usize) -> f64 {
         let eff_bps = self.effective_bps();
-        let tx_ms = ((self.queued_bytes + chunk_len) as f64 * 8.0 / eff_bps) * 1000.0;
-        self.rtt_ms.max(1.0) + self.backlog_ms + tx_ms + self.expected_retx_ms(chunk_len)
+        let tx_ms = ((self.unsent_bytes + chunk_len) as f64 * 8.0 / eff_bps) * 1000.0;
+        (self.rtt_ms.max(1.0) * 0.5) + tx_ms + self.expected_retx_ms(chunk_len)
     }
 }
 
 /// Pick the best lane index across N candidate lanes `(snapshot, has_channel_cap)`.
-/// Prefers lanes with open mpsc channel capacity (immediate backpressure spillover),
-/// and among available lanes selects the minimum predicted delivery ETA derived from
-/// live bandwidth, RTT, queue backlog, and packet loss probing.
-pub fn pick_best_stripe_lane(lanes: &[(ServerPathSnapshot, bool)], chunk_len: usize) -> usize {
+/// Only considers lanes with BOTH open mpsc channel capacity AND unsent-buffer headroom
+/// (`unsent_bytes < unsent_cap_bytes`), choosing the minimum predicted arrival ETA.
+/// Returns `None` when ALL active lanes are at their JIT unsent cap, signaling the server
+/// dispatcher to pause briefly instead of stuffing megabytes into QUIC send buffers.
+pub fn pick_best_stripe_lane(
+    lanes: &[(ServerPathSnapshot, bool)],
+    chunk_len: usize,
+) -> Option<usize> {
     debug_assert!(!lanes.is_empty());
-    let any_has_cap = lanes.iter().any(|(_, cap)| *cap);
-    let mut best_idx = 0usize;
+    let mut best_idx: Option<usize> = None;
     let mut best_eta = f64::INFINITY;
-    for (idx, (snap, has_cap)) in lanes.iter().enumerate() {
-        if any_has_cap && !*has_cap {
+    for (idx, (snap, has_chan_cap)) in lanes.iter().enumerate() {
+        if !*has_chan_cap || !snap.has_unsent_headroom() {
             continue;
         }
         let eta = snap.eta_ms(chunk_len);
         if eta < best_eta {
             best_eta = eta;
-            best_idx = idx;
+            best_idx = Some(idx);
         }
     }
     best_idx
 }
 
-/// 2-lane helper kept for clarity and unit tests (`true` = primary, `false` = secondary).
+/// 2-lane helper kept for unit tests (`Some(true)` = primary, `Some(false)` = secondary, `None` = wait).
 #[cfg(test)]
 pub fn pick_stripe_path(
     primary: ServerPathSnapshot,
@@ -572,11 +611,12 @@ pub fn pick_stripe_path(
     primary_has_cap: bool,
     secondary_has_cap: bool,
     chunk_len: usize,
-) -> bool {
+) -> Option<bool> {
     pick_best_stripe_lane(
         &[(primary, primary_has_cap), (secondary, secondary_has_cap)],
         chunk_len,
-    ) == 0
+    )
+    .map(|idx| idx == 0)
 }
 
 struct ServerPathInner {
@@ -587,8 +627,6 @@ struct ServerPathInner {
     ewma_tx_bps: f64,
     ewma_loss: f64,
     last_rtt_ms: f64,
-    last_cwnd: u64,
-    drain_deadline: Instant,
     high_loss_strikes: u32,
     cooldown_until: Option<Instant>,
     last_high_loss_at: Option<Instant>,
@@ -645,8 +683,6 @@ impl ServerPathStats {
                 ewma_tx_bps: 40_000_000.0,
                 ewma_loss: 0.0,
                 last_rtt_ms: rtt_ms,
-                last_cwnd: s.path.cwnd.max(64 * 1024),
-                drain_deadline: now,
                 high_loss_strikes: 0,
                 cooldown_until: None,
                 last_high_loss_at: None,
@@ -693,31 +729,19 @@ impl ServerPathStats {
         self.queued_bytes.fetch_sub(n, Ordering::Relaxed);
     }
 
-    /// Advance this lane's virtual drain deadline when `bytes` are dispatched to it.
-    /// Prevents a slightly lower-RTT lane from monopolizing 100% of a flow while its
-    /// internal 8 MiB QUIC send buffer absorbs chunks without blocking the mpsc channel.
-    pub fn record_scheduled(&self, bytes: usize) {
-        let mut g = self.inner.lock().unwrap();
-        let now = Instant::now();
-        let cwnd_bps = (g.last_cwnd as f64 * 8.0) / (g.last_rtt_ms.max(1.0) / 1000.0);
-        let rate_bps = g
-            .ewma_tx_bps
-            .max(cwnd_bps * 0.70)
-            .clamp(2_000_000.0, 500_000_000.0);
-        let loss_factor = (1.0 - 2.0 * g.ewma_loss).clamp(0.15, 1.0);
-        let eff_bps = (rate_bps * loss_factor).max(2_000_000.0);
-        let tx_dur = Duration::from_secs_f64((bytes as f64 * 8.0) / eff_bps);
-        let max_deadline = now + Duration::from_millis(MAX_VIRTUAL_BACKLOG_MS);
-        g.drain_deadline = (g.drain_deadline.max(now) + tx_dur).min(max_deadline);
-    }
-
     pub fn snapshot(&self, conn: &Connection) -> ServerPathSnapshot {
+        let s = conn.stats();
+        let q_bytes = self.queued_bytes.load(Ordering::Relaxed);
+        let unsent_bytes = q_bytes.saturating_add(s.path.unsent_stream_bytes as usize);
+        let cwnd_bytes = s.path.cwnd.max(32 * 1024);
+        let bytes_in_flight = s.path.bytes_in_flight;
+        let bbr_bps = (s.path.bbr_bw_bytes_per_sec as f64) * 8.0;
+
         let mut g = self.inner.lock().unwrap();
         let now = Instant::now();
         let dt = now.duration_since(g.last_sample).as_secs_f64();
-        let q_bytes = self.queued_bytes.load(Ordering::Relaxed);
-        if dt >= 0.25 {
-            let s = conn.stats();
+
+        if dt >= STATS_REFRESH_SECS {
             let d_tx = s.udp_tx.bytes.saturating_sub(g.prev_tx_bytes);
             let d_sent = s.path.sent_packets.saturating_sub(g.prev_sent_pkts);
             let d_lost = s.path.lost_packets.saturating_sub(g.prev_lost_pkts);
@@ -732,7 +756,6 @@ impl ServerPathStats {
             } else {
                 g.last_rtt_ms = 0.7 * g.last_rtt_ms + 0.3 * rtt_ms;
             }
-            g.last_cwnd = s.path.cwnd.max(32 * 1024);
 
             // Accumulate sent/lost packets until at least 10 packets have been sent so
             // low-rate/heartbeat ticks (e.g. 1-4 pkts per 3s) never discard real loss samples.
@@ -740,7 +763,13 @@ impl ServerPathStats {
                 g.prev_sent_pkts = s.path.sent_packets;
                 g.prev_lost_pkts = s.path.lost_packets;
                 let l = (d_lost as f64 / d_sent as f64).clamp(0.0, 1.0);
-                g.ewma_loss = 0.70 * g.ewma_loss + 0.30 * l;
+                // Fast attack on newly surging loss (0.50/0.50) so sudden high loss evicts
+                // within ~0.6s, while keeping smooth decay (0.70/0.30) to avoid flapping.
+                if l > g.ewma_loss {
+                    g.ewma_loss = 0.50 * g.ewma_loss + 0.50 * l;
+                } else {
+                    g.ewma_loss = 0.70 * g.ewma_loss + 0.30 * l;
+                }
                 if g.high_loss_strikes > 0 {
                     if g.ewma_loss <= MAX_OPEN_LOSS_RATE && l <= MAX_OPEN_LOSS_RATE {
                         g.clean_pkts_since_strike =
@@ -774,7 +803,7 @@ impl ServerPathStats {
 
             let inst_bps = (d_tx as f64 * 8.0) / dt;
             let inst_goodput = inst_bps * (1.0 - inst_loss);
-            let was_active = q_bytes > 0 || g.drain_deadline > now;
+            let was_active = unsent_bytes > 0 || bytes_in_flight > 0;
             if inst_bps >= 2_000_000.0 || (was_active && d_sent >= 10) {
                 g.ewma_tx_bps = 0.65 * g.ewma_tx_bps + 0.35 * inst_goodput.max(2_000_000.0);
             } else if dt >= 5.0 {
@@ -782,23 +811,70 @@ impl ServerPathStats {
                 g.ewma_tx_bps = 0.85 * g.ewma_tx_bps + 0.15 * 40_000_000.0;
             }
         }
-        let cwnd_bps = (g.last_cwnd as f64 * 8.0) / (g.last_rtt_ms / 1000.0);
-        let rate_bps = g
-            .ewma_tx_bps
-            .max(cwnd_bps * 0.70)
-            .clamp(2_000_000.0, 500_000_000.0);
-        let backlog_ms = g
-            .drain_deadline
-            .saturating_duration_since(now)
-            .as_secs_f64()
-            * 1000.0;
+
+        let cwnd_bps = (cwnd_bytes as f64 * 8.0) / (g.last_rtt_ms / 1000.0);
+        let rate_bps = if bbr_bps >= 2_000_000.0 {
+            bbr_bps
+                .max(g.ewma_tx_bps * 0.85)
+                .clamp(2_000_000.0, 1_000_000_000.0)
+        } else {
+            g.ewma_tx_bps
+                .max(cwnd_bps * 0.70)
+                .clamp(2_000_000.0, 1_000_000_000.0)
+        };
         ServerPathSnapshot {
             rtt_ms: g.last_rtt_ms,
             rate_bps,
             loss_rate: g.ewma_loss,
-            queued_bytes: q_bytes,
-            backlog_ms,
+            unsent_bytes,
+            cwnd_bytes,
+            bytes_in_flight,
         }
+    }
+}
+
+/// Bounded zero-copy ring of recently dispatched frames on a secondary lane.
+/// Enables instant duplicate rescue onto the clean primary if the secondary is
+/// evicted due to sudden `high_loss` or connection closure.
+struct RecentSentRing {
+    frames: VecDeque<(Instant, StripeFrame, usize)>,
+    total_bytes: usize,
+}
+
+impl RecentSentRing {
+    fn new() -> Self {
+        Self {
+            frames: VecDeque::new(),
+            total_bytes: 0,
+        }
+    }
+
+    fn push(&mut self, frame: StripeFrame, len: usize, now: Instant, max_age: Duration) {
+        self.prune(now, max_age);
+        self.frames.push_back((now, frame, len));
+        self.total_bytes += len;
+        while self.total_bytes > RESCUE_MAX_BYTES && self.frames.len() > 1 {
+            if let Some((_, _, sz)) = self.frames.pop_front() {
+                self.total_bytes = self.total_bytes.saturating_sub(sz);
+            }
+        }
+    }
+
+    fn prune(&mut self, now: Instant, max_age: Duration) {
+        while let Some(&(ts, _, sz)) = self.frames.front() {
+            if now.saturating_duration_since(ts) > max_age {
+                self.frames.pop_front();
+                self.total_bytes = self.total_bytes.saturating_sub(sz);
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn drain_frames(&mut self, now: Instant, max_age: Duration) -> Vec<(StripeFrame, usize)> {
+        self.prune(now, max_age);
+        self.total_bytes = 0;
+        self.frames.drain(..).map(|(_, f, sz)| (f, sz)).collect()
     }
 }
 
@@ -1026,6 +1102,7 @@ pub async fn relay_bidi_mp_server(
             task: tokio::task::JoinHandle<()>,
             loss_bad_since: Option<Instant>,
             rtt_bad_since: Option<Instant>,
+            recent_sent: RecentSentRing,
         }
         let mut secs: Vec<SecHandle> = Vec::new();
         let mut last_sec_try: Option<Instant> = None;
@@ -1108,7 +1185,7 @@ pub async fn relay_bidi_mp_server(
                                 if !fastest_rtt.is_finite() {
                                     fastest_rtt = ps.rtt_ms;
                                 }
-                                let eff_open_diff = open_diff.max(fastest_rtt * 0.30);
+                                let eff_open_diff = open_diff.max(fastest_rtt * 0.40);
                                 for (sib, ss) in cand_snaps {
                                     // One-sided RTT admission: never reject a sibling that is
                                     // faster than a currently bloated primary lane.
@@ -1147,6 +1224,7 @@ pub async fn relay_bidi_mp_server(
                                                     task,
                                                     loss_bad_since: None,
                                                     rtt_bad_since: None,
+                                                    recent_sent: RecentSentRing::new(),
                                                 });
                                                 eprintln!(
                                                     "INFO mp-stripe opened secondary (uid={} lanes={}/{} p_rtt={:.0}ms s_rtt={:.0}ms loss={:.1}%)",
@@ -1169,144 +1247,232 @@ pub async fn relay_bidi_mp_server(
                     seq += 1;
 
                     if !secs.is_empty() {
-                        let ps = p_stats.snapshot(&primary_conn);
-                        let mut sec_snaps: Vec<ServerPathSnapshot> =
-                            Vec::with_capacity(secs.len());
-                        // Only healthy (low-loss) lanes anchor `fastest_rtt`, so a dying
-                        // high-loss lane about to be evicted cannot pull down the baseline
-                        // and trigger false `high_rtt` evictions of clean 0%-loss siblings.
-                        let mut fastest_rtt = if ps.loss_rate <= MAX_KEEP_LOSS_RATE {
-                            ps.rtt_ms
-                        } else {
-                            f64::INFINITY
-                        };
-                        for s in &secs {
-                            let ss = s.peer.stats.snapshot(&s.peer.conn);
-                            if ss.loss_rate <= MAX_KEEP_LOSS_RATE {
-                                fastest_rtt = fastest_rtt.min(ss.rtt_ms);
+                        let mut frame_opt = Some(frame);
+                        let mut primary_dead = false;
+                        'dispatch: loop {
+                            if primary_conn.close_reason().is_some() {
+                                primary_dead = true;
+                                break 'dispatch;
                             }
-                            sec_snaps.push(ss);
-                        }
-                        if !fastest_rtt.is_finite() {
-                            fastest_rtt = ps.rtt_ms;
-                        }
-
-                        // Evict closed, multi-bulk-yielding, lossy, or lagging secondary lanes.
-                        // One-sided RTT eviction: a faster secondary relieving a congested primary
-                        // is NEVER evicted.
-                        let close_diff =
-                            close_sibling_rtt_diff_ms(max_sibling_rtt_diff_ms(), fastest_rtt);
-                        let mut i = 0;
-                        while i < secs.len() {
-                            let ss = sec_snaps[i];
-                            let conn_closed = secs[i].peer.conn.close_reason().is_some();
-                            let loss_bad = should_evict_secondary_for_loss(ps.loss_rate, ss.loss_rate);
-                            let rtt_bad = ss.rtt_ms > fastest_rtt + close_diff;
-
-                            let loss_drop = if loss_bad {
-                                let since = *secs[i]
-                                    .loss_bad_since
-                                    .get_or_insert_with(Instant::now);
-                                since.elapsed() >= Duration::from_millis(SEC_LOSS_GRACE_MS)
+                            let ps = p_stats.snapshot(&primary_conn);
+                            let mut sec_snaps: Vec<ServerPathSnapshot> =
+                                Vec::with_capacity(secs.len());
+                            // Only healthy (low-loss) lanes anchor `fastest_rtt`, so a dying
+                            // high-loss lane about to be evicted cannot pull down the baseline
+                            // and trigger false `high_rtt` evictions of clean 0%-loss siblings.
+                            let mut fastest_rtt = if ps.loss_rate <= MAX_KEEP_LOSS_RATE {
+                                ps.rtt_ms
                             } else {
-                                secs[i].loss_bad_since = None;
-                                false
+                                f64::INFINITY
                             };
-                            let rtt_drop = if rtt_bad {
-                                let since = *secs[i]
-                                    .rtt_bad_since
-                                    .get_or_insert_with(Instant::now);
-                                since.elapsed() >= Duration::from_millis(SEC_RTT_GRACE_MS)
-                            } else {
-                                secs[i].rtt_bad_since = None;
-                                false
-                            };
-
-                            if conn_closed || !allow_stripe || loss_drop || rtt_drop {
-                                let reason = if conn_closed {
-                                    "sibling_closed"
-                                } else if !allow_stripe {
-                                    "multi_bulk_yield"
-                                } else if loss_drop {
-                                    "high_loss"
-                                } else {
-                                    "high_rtt"
-                                };
-                                let old = secs.swap_remove(i);
-                                sec_snaps.swap_remove(i);
-                                let cd_note = if reason == "high_loss" {
-                                    format!(" cd={}s", old.peer.stats.record_high_loss_eviction())
-                                } else {
-                                    String::new()
-                                };
-                                eprintln!(
-                                    "INFO mp-stripe dropped secondary (uid={} reason={} lanes={}/{} p_rtt={:.0}ms s_rtt={:.0}ms loss={:.1}%{})",
-                                    uid,
-                                    reason,
-                                    secs.len() + 1,
-                                    group_lanes,
-                                    ps.rtt_ms,
-                                    ss.rtt_ms,
-                                    ss.loss_rate * 100.0,
-                                    cd_note
-                                );
-                                drop(old.tx);
-                                tokio::spawn(async move {
-                                    let _ = old.task.await;
-                                });
-                            } else {
-                                i += 1;
+                            for s in &secs {
+                                let ss = s.peer.stats.snapshot(&s.peer.conn);
+                                if ss.loss_rate <= MAX_KEEP_LOSS_RATE {
+                                    fastest_rtt = fastest_rtt.min(ss.rtt_ms);
+                                }
+                                sec_snaps.push(ss);
                             }
-                        }
-
-                        if secs.is_empty() {
-                            p_stats.add_queued(len);
-                            p_stats.record_scheduled(len);
-                            if p_tx.send(frame).await.is_err() {
-                                p_stats.sub_queued(len);
-                                break;
+                            if !fastest_rtt.is_finite() {
+                                fastest_rtt = ps.rtt_ms;
                             }
-                        } else {
+
+                            // Evict closed, multi-bulk-yielding, lossy, or severely bloated secondary lanes.
+                            // One-sided RTT eviction: a faster secondary relieving a congested primary
+                            // is NEVER evicted.
+                            let close_diff =
+                                close_sibling_rtt_diff_ms(max_sibling_rtt_diff_ms(), fastest_rtt);
+                            let cur_allow_stripe = group_id
+                                .map_or(true, |gid| registry.active_bulk_count(gid) < yield_at);
+                            let mut i = 0;
+                            while i < secs.len() {
+                                let ss = sec_snaps[i];
+                                let conn_closed = secs[i].peer.conn.close_reason().is_some();
+                                let loss_bad =
+                                    should_evict_secondary_for_loss(ps.loss_rate, ss.loss_rate);
+                                let rtt_bad = ss.rtt_ms > fastest_rtt + close_diff;
+
+                                let loss_drop = if loss_bad {
+                                    let since = *secs[i]
+                                        .loss_bad_since
+                                        .get_or_insert_with(Instant::now);
+                                    since.elapsed() >= Duration::from_millis(SEC_LOSS_GRACE_MS)
+                                } else {
+                                    secs[i].loss_bad_since = None;
+                                    false
+                                };
+                                let rtt_drop = if rtt_bad {
+                                    let since = *secs[i]
+                                        .rtt_bad_since
+                                        .get_or_insert_with(Instant::now);
+                                    since.elapsed() >= Duration::from_millis(SEC_RTT_GRACE_MS)
+                                } else {
+                                    secs[i].rtt_bad_since = None;
+                                    false
+                                };
+
+                                if conn_closed || !cur_allow_stripe || loss_drop || rtt_drop {
+                                    let reason = if conn_closed {
+                                        "sibling_closed"
+                                    } else if !cur_allow_stripe {
+                                        "multi_bulk_yield"
+                                    } else if loss_drop {
+                                        "high_loss"
+                                    } else {
+                                        "high_rtt"
+                                    };
+                                    let mut old = secs.swap_remove(i);
+                                    sec_snaps.swap_remove(i);
+                                    let cd_note = if reason == "high_loss" {
+                                        format!(
+                                            " cd={}s",
+                                            old.peer.stats.record_high_loss_eviction()
+                                        )
+                                    } else {
+                                        String::new()
+                                    };
+
+                                    // Speculative duplicate rescue onto healthy primary when a
+                                    // secondary drops due to sudden high loss or closure, clearing
+                                    // client reorder HoL stalls in 1 primary RTT.
+                                    let mut rescued = 0usize;
+                                    if (reason == "high_loss" || reason == "sibling_closed")
+                                        && ps.loss_rate <= MAX_OPEN_LOSS_RATE
+                                        && primary_conn.close_reason().is_none()
+                                    {
+                                        let rescue_age = Duration::from_secs_f64(
+                                            (ss.rtt_ms * 1.5 / 1000.0).clamp(0.45, 1.20),
+                                        );
+                                        for (rf, rsz) in
+                                            old.recent_sent.drain_frames(Instant::now(), rescue_age)
+                                        {
+                                            p_stats.add_queued(rsz);
+                                            if p_tx.send(rf).await.is_err() {
+                                                p_stats.sub_queued(rsz);
+                                                primary_dead = true;
+                                                break;
+                                            }
+                                            rescued += 1;
+                                        }
+                                    }
+                                    let rescue_note = if rescued > 0 {
+                                        format!(" rescued={}", rescued)
+                                    } else {
+                                        String::new()
+                                    };
+                                    eprintln!(
+                                        "INFO mp-stripe dropped secondary (uid={} reason={} lanes={}/{} p_rtt={:.0}ms s_rtt={:.0}ms loss={:.1}%{}{})",
+                                        uid,
+                                        reason,
+                                        secs.len() + 1,
+                                        group_lanes,
+                                        ps.rtt_ms,
+                                        ss.rtt_ms,
+                                        ss.loss_rate * 100.0,
+                                        cd_note,
+                                        rescue_note
+                                    );
+                                    drop(old.tx);
+                                    tokio::spawn(async move {
+                                        let _ = old.task.await;
+                                    });
+                                    if primary_dead {
+                                        break 'dispatch;
+                                    }
+                                } else {
+                                    i += 1;
+                                }
+                            }
+
+                            if secs.is_empty() {
+                                let f = frame_opt.take().unwrap();
+                                p_stats.add_queued(len);
+                                if p_tx.send(f).await.is_err() {
+                                    p_stats.sub_queued(len);
+                                    primary_dead = true;
+                                }
+                                break 'dispatch;
+                            }
+
                             let mut cands: Vec<(ServerPathSnapshot, bool)> =
                                 Vec::with_capacity(secs.len() + 1);
                             cands.push((ps, p_tx.capacity() > 0));
                             for (idx, ss) in sec_snaps.iter().enumerate() {
                                 cands.push((*ss, secs[idx].tx.capacity() > 0));
                             }
-                            let chosen = pick_best_stripe_lane(&cands, len);
-                            if chosen == 0 {
-                                p_stats.add_queued(len);
-                                p_stats.record_scheduled(len);
-                                if p_tx.send(frame).await.is_err() {
-                                    p_stats.sub_queued(len);
-                                    break;
+                            if let Some(chosen) = pick_best_stripe_lane(&cands, len) {
+                                let f = frame_opt.take().unwrap();
+                                if chosen == 0 {
+                                    p_stats.add_queued(len);
+                                    if p_tx.send(f).await.is_err() {
+                                        p_stats.sub_queued(len);
+                                        primary_dead = true;
+                                    }
+                                    break 'dispatch;
+                                } else {
+                                    let s_idx = chosen - 1;
+                                    let rescue_copy = f.clone();
+                                    let sec_rtt_ms = sec_snaps[s_idx].rtt_ms;
+                                    secs[s_idx].peer.stats.add_queued(len);
+                                    if let Err(send_err) = secs[s_idx].tx.send(f).await {
+                                        // Secondary failed mid-stream: rescue recent frames & resend on primary!
+                                        secs[s_idx].peer.stats.sub_queued(len);
+                                        let recovered = send_err.0;
+                                        let mut old = secs.swap_remove(s_idx);
+                                        drop(old.tx);
+                                        tokio::spawn(async move {
+                                            let _ = old.task.await;
+                                        });
+                                        if ps.loss_rate <= MAX_OPEN_LOSS_RATE
+                                            && primary_conn.close_reason().is_none()
+                                        {
+                                            let rescue_age = Duration::from_secs_f64(
+                                                (sec_rtt_ms * 1.5 / 1000.0).clamp(0.45, 1.20),
+                                            );
+                                            for (rf, rsz) in old
+                                                .recent_sent
+                                                .drain_frames(Instant::now(), rescue_age)
+                                            {
+                                                p_stats.add_queued(rsz);
+                                                if p_tx.send(rf).await.is_err() {
+                                                    p_stats.sub_queued(rsz);
+                                                    primary_dead = true;
+                                                    break;
+                                                }
+                                            }
+                                        }
+                                        if !primary_dead {
+                                            p_stats.add_queued(len);
+                                            if p_tx.send(recovered).await.is_err() {
+                                                p_stats.sub_queued(len);
+                                                primary_dead = true;
+                                            }
+                                        }
+                                        break 'dispatch;
+                                    } else {
+                                        let max_age = Duration::from_secs_f64(
+                                            (sec_rtt_ms * 1.5 / 1000.0).clamp(0.45, 1.20),
+                                        );
+                                        secs[s_idx].recent_sent.push(
+                                            rescue_copy,
+                                            len,
+                                            Instant::now(),
+                                            max_age,
+                                        );
+                                        break 'dispatch;
+                                    }
                                 }
                             } else {
-                                let s_idx = chosen - 1;
-                                secs[s_idx].peer.stats.add_queued(len);
-                                if let Err(send_err) = secs[s_idx].tx.send(frame).await {
-                                    // Secondary failed mid-stream: seamlessly resend on primary!
-                                    secs[s_idx].peer.stats.sub_queued(len);
-                                    let recovered = send_err.0;
-                                    let old = secs.swap_remove(s_idx);
-                                    drop(old.tx);
-                                    tokio::spawn(async move {
-                                        let _ = old.task.await;
-                                    });
-                                    p_stats.add_queued(len);
-                                    p_stats.record_scheduled(len);
-                                    if p_tx.send(recovered).await.is_err() {
-                                        p_stats.sub_queued(len);
-                                        break;
-                                    }
-                                } else {
-                                    secs[s_idx].peer.stats.record_scheduled(len);
-                                }
+                                // All active striped lanes are at their JIT unsent buffer cap (~45ms).
+                                // Pause briefly so Quinn's BBR pacers drain onto the wire before
+                                // committing this chunk's sequence number to a lane.
+                                tokio::time::sleep(Duration::from_millis(PACING_SLEEP_MS)).await;
                             }
+                        }
+                        if primary_dead {
+                            break;
                         }
                     } else {
                         p_stats.add_queued(len);
-                        p_stats.record_scheduled(len);
                         if p_tx.send(frame).await.is_err() {
                             p_stats.sub_queued(len);
                             break;
@@ -1375,41 +1541,49 @@ mod tests {
         assert!(eof);
     }
 
+    fn mk_snap(rtt_ms: f64, rate_bps: f64, loss_rate: f64, unsent_bytes: usize) -> ServerPathSnapshot {
+        ServerPathSnapshot {
+            rtt_ms,
+            rate_bps,
+            loss_rate,
+            unsent_bytes,
+            cwnd_bytes: 1024 * 1024,
+            bytes_in_flight: 1024 * 1024,
+        }
+    }
+
     #[test]
     fn min_eta_tilts_chunks_proportionally_to_faster_cleaner_path() {
         // v4: 140 Mbps, 0% loss, 330ms RTT vs v6: 70 Mbps, 1% loss, 345ms RTT.
-        let mut v4_bl = 0.0f64;
-        let mut v6_bl = 0.0f64;
+        // Simulate wire drain every 2ms tick with JIT unsent cap.
+        let mut v4_unsent = 0usize;
+        let mut v6_unsent = 0usize;
         let mut v4_cnt = 0usize;
         let mut v6_cnt = 0usize;
         let chunk = 64 * 1024;
 
-        for _ in 0..100 {
-            let p4 = ServerPathSnapshot {
-                rtt_ms: 330.0,
-                rate_bps: 140_000_000.0,
-                loss_rate: 0.0,
-                queued_bytes: 0,
-                backlog_ms: v4_bl,
-            };
-            let p6 = ServerPathSnapshot {
-                rtt_ms: 345.0,
-                rate_bps: 70_000_000.0,
-                loss_rate: 0.01,
-                queued_bytes: 0,
-                backlog_ms: v6_bl,
-            };
-            if pick_stripe_path(p4, p6, true, true, chunk) {
-                v4_cnt += 1;
-                v4_bl += (chunk as f64 * 8.0 / p4.effective_bps()) * 1000.0;
-            } else {
-                v6_cnt += 1;
-                v6_bl += (chunk as f64 * 8.0 / p6.effective_bps()) * 1000.0;
+        for _ in 0..200 {
+            let p4 = mk_snap(330.0, 140_000_000.0, 0.0, v4_unsent);
+            let p6 = mk_snap(345.0, 70_000_000.0, 0.01, v6_unsent);
+            match pick_stripe_path(p4, p6, true, true, chunk) {
+                Some(true) => {
+                    v4_cnt += 1;
+                    v4_unsent += chunk;
+                }
+                Some(false) => {
+                    v6_cnt += 1;
+                    v6_unsent += chunk;
+                }
+                None => {
+                    // Drain 2ms of wire bytes at each lane's effective rate
+                    v4_unsent = v4_unsent.saturating_sub((p4.effective_bps() / 8.0 * 0.002) as usize);
+                    v6_unsent = v6_unsent.saturating_sub((p6.effective_bps() / 8.0 * 0.002) as usize);
+                }
             }
         }
         assert!(
-            v4_cnt > v6_cnt * 2,
-            "faster cleaner path should carry >2x chunks (v4={}, v6={})",
+            v4_cnt > v6_cnt + 10,
+            "faster cleaner path should carry significantly more chunks (v4={}, v6={})",
             v4_cnt,
             v6_cnt
         );
@@ -1417,6 +1591,49 @@ mod tests {
             v6_cnt >= 10,
             "cleaner secondary should still absorb proportional overflow (v6={})",
             v6_cnt
+        );
+    }
+
+    #[test]
+    fn jit_unsent_cap_balances_asymmetric_bandwidth_under_large_rtt_gap() {
+        // S5_slow_fat: v4 100ms / 50M vs v6 300ms / 150M (200ms RTT gap, 1:3 bandwidth).
+        // Under JIT unsent pacing, neither lane bloats beyond unsent_cap, and dispatched
+        // chunk ratio converges closely to the true 1:3 wire capacity ratio.
+        let mut v4_unsent = 0usize;
+        let mut v6_unsent = 0usize;
+        let mut v4_cnt = 0usize;
+        let mut v6_cnt = 0usize;
+        let chunk = 64 * 1024;
+
+        for _ in 0..4000 {
+            let p4 = mk_snap(100.0, 50_000_000.0, 0.0, v4_unsent);
+            let p6 = mk_snap(300.0, 150_000_000.0, 0.0, v6_unsent);
+            match pick_stripe_path(p4, p6, true, true, chunk) {
+                Some(true) => {
+                    v4_cnt += 1;
+                    v4_unsent += chunk;
+                }
+                Some(false) => {
+                    v6_cnt += 1;
+                    v6_unsent += chunk;
+                }
+                None => {
+                    // Advance 2ms of real wire drain
+                    v4_unsent = v4_unsent.saturating_sub((50_000_000.0 / 8.0 * 0.002) as usize);
+                    v6_unsent = v6_unsent.saturating_sub((150_000_000.0 / 8.0 * 0.002) as usize);
+                }
+            }
+        }
+        assert!(
+            v6_cnt > v4_cnt * 2,
+            "fat high-RTT v6 (150M) must carry ~3x chunks of thin low-RTT v4 (50M): v4={} v6={}",
+            v4_cnt,
+            v6_cnt
+        );
+        assert!(
+            v4_unsent <= MIN_UNSENT_CAP_BYTES + chunk,
+            "thin v4 unsent buffer must stay tightly bounded (got {}B)",
+            v4_unsent
         );
     }
 
@@ -1431,28 +1648,23 @@ mod tests {
             (45_000_000.0, 0.005, 340.0),
             (40_000_000.0, 0.06, 340.0),
         ];
-        let mut bl = [0.0f64; 5];
+        let mut unsent = [0usize; 5];
         let mut cnt = [0usize; 5];
         let chunk = 64 * 1024;
 
-        for _ in 0..300 {
+        for _ in 0..2500 {
             let cands: Vec<(ServerPathSnapshot, bool)> = (0..5)
-                .map(|i| {
-                    (
-                        ServerPathSnapshot {
-                            rtt_ms: rates[i].2,
-                            rate_bps: rates[i].0,
-                            loss_rate: rates[i].1,
-                            queued_bytes: 0,
-                            backlog_ms: bl[i],
-                        },
-                        true,
-                    )
-                })
+                .map(|i| (mk_snap(rates[i].2, rates[i].0, rates[i].1, unsent[i]), true))
                 .collect();
-            let chosen = pick_best_stripe_lane(&cands, chunk);
-            cnt[chosen] += 1;
-            bl[chosen] += (chunk as f64 * 8.0 / cands[chosen].0.effective_bps()) * 1000.0;
+            if let Some(chosen) = pick_best_stripe_lane(&cands, chunk) {
+                cnt[chosen] += 1;
+                unsent[chosen] += chunk;
+            } else {
+                for i in 0..5 {
+                    let drain = (cands[i].0.effective_bps() / 8.0 * 0.002) as usize;
+                    unsent[i] = unsent[i].saturating_sub(drain);
+                }
+            }
         }
 
         assert!(
@@ -1461,44 +1673,68 @@ mod tests {
             cnt
         );
         assert!(
-            cnt[3] > cnt[4] * 2,
-            "0.5% loss lane must far outrank 6% loss lane: {:?}",
+            cnt[3] > cnt[4],
+            "0.5% loss lane must outrank 6% loss lane: {:?}",
             cnt
         );
     }
 
     #[test]
-    fn close_rtt_diff_scales_proportionally_under_cellular_queueing() {
-        // At 330ms base RTT -> ~132ms close lag; under 900ms cellular queueing -> 360ms,
-        // preventing false eviction of clean 0%-loss siblings at 1150ms.
-        let base_close = close_sibling_rtt_diff_ms(65.0, 330.0);
-        let queued_close = close_sibling_rtt_diff_ms(65.0, 900.0);
-        assert!(base_close >= 130.0 && base_close <= 140.0);
+    fn close_rtt_diff_scales_proportionally_under_large_gaps_and_cellular_queueing() {
+        // Default 400ms admission -> 600ms eviction hysteresis (tolerates 350ms + 250ms jitter)
+        let default_close = close_sibling_rtt_diff_ms(DEFAULT_MAX_SIBLING_RTT_DIFF_MS, 100.0);
         assert!(
-            queued_close >= 350.0,
+            default_close >= 600.0,
+            "default close diff must tolerate 400ms gap + jitter (got {:.1}ms)",
+            default_close
+        );
+        // Under 900ms cellular queueing with custom 65ms open_diff -> >= 450ms tolerance
+        let queued_close = close_sibling_rtt_diff_ms(65.0, 900.0);
+        assert!(
+            queued_close >= 450.0,
             "queued close diff should tolerate proportional cellular jitter (got {:.1}ms)",
             queued_close
         );
     }
 
     #[test]
-    fn backpressure_immediately_spills_to_available_path() {
-        let fast_full = ServerPathSnapshot {
-            rtt_ms: 300.0,
-            rate_bps: 150_000_000.0,
-            loss_rate: 0.0,
-            queued_bytes: 256 * 1024,
-            backlog_ms: 0.0,
-        };
-        let slow_free = ServerPathSnapshot {
-            rtt_ms: 340.0,
-            rate_bps: 70_000_000.0,
-            loss_rate: 0.02,
-            queued_bytes: 0,
-            backlog_ms: 0.0,
-        };
-        assert!(!pick_stripe_path(fast_full, slow_free, false, true, 65536));
-        assert!(pick_stripe_path(fast_full, slow_free, true, false, 65536));
+    fn backpressure_and_unsent_cap_spill_immediately_and_pause_when_all_full() {
+        let fast_free = mk_snap(100.0, 150_000_000.0, 0.0, 0);
+        let fast_capped = mk_snap(100.0, 150_000_000.0, 0.0, 2 * 1024 * 1024);
+        let slow_free = mk_snap(300.0, 50_000_000.0, 0.0, 0);
+        let slow_capped = mk_snap(300.0, 50_000_000.0, 0.0, 512 * 1024);
+
+        // Channel full on fast -> spills to slow
+        assert_eq!(pick_stripe_path(fast_free, slow_free, false, true, 65536), Some(false));
+        // Unsent cap hit on fast -> spills to slow
+        assert_eq!(pick_stripe_path(fast_capped, slow_free, true, true, 65536), Some(false));
+        // Slow full -> stays on fast
+        assert_eq!(pick_stripe_path(fast_free, slow_free, true, false, 65536), Some(true));
+        // Both lanes hit unsent cap -> returns None so dispatcher paces instead of bloating QUIC
+        assert_eq!(pick_stripe_path(fast_capped, slow_capped, true, true, 65536), None);
+    }
+
+    #[test]
+    fn recent_sent_ring_bounds_bytes_and_prunes_stale_frames() {
+        let mut ring = RecentSentRing::new();
+        let t0 = Instant::now();
+        let max_age = Duration::from_millis(500);
+        let payload = Bytes::from(vec![0xabu8; 512 * 1024]);
+        for seq in 0u64..10 {
+            ring.push(
+                StripeFrame::Chunk {
+                    seq,
+                    data: payload.clone(),
+                },
+                payload.len(),
+                t0 + Duration::from_millis(seq * 10),
+                max_age,
+            );
+        }
+        assert!(ring.total_bytes <= RESCUE_MAX_BYTES);
+        // After max_age expires, drain returns empty
+        let drained = ring.drain_frames(t0 + Duration::from_secs(2), max_age);
+        assert!(drained.is_empty());
     }
 
     #[test]

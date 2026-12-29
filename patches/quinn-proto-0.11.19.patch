@@ -1,11 +1,16 @@
 --- a/src/congestion.rs
 +++ b/src/congestion.rs
-@@ -65,6 +65,11 @@
+@@ -65,6 +65,16 @@
      /// Number of ack-eliciting bytes that may be in flight
      fn window(&self) -> u64;
  
 +    /// Optional explicit pacing rate in bytes/sec for rate-based controllers.
 +    fn pacing_rate(&self) -> Option<u64> {
++        None
++    }
++
++    /// Optional estimated bottleneck bandwidth in bytes/sec for multipath scheduling.
++    fn estimated_bandwidth(&self) -> Option<u64> {
 +        None
 +    }
 +
@@ -414,7 +419,17 @@
                          now,
                      ) {
                          self.timers.set(Timer::Pacing, delay);
-@@ -1471,6 +1481,7 @@
+@@ -1292,6 +1302,9 @@
+         stats.path.min_rtt = self.path.rtt.min();
+         stats.path.cwnd = self.path.congestion.window();
+         stats.path.current_mtu = self.path.mtud.current_mtu();
++        stats.path.bytes_in_flight = self.path.in_flight.bytes;
++        stats.path.unsent_stream_bytes = self.streams.total_unsent_bytes();
++        stats.path.bbr_bw_bytes_per_sec = self.path.congestion.estimated_bandwidth().unwrap_or(0);
+ 
+         stats
+     }
+@@ -1471,6 +1484,7 @@
          if ack.largest >= self.spaces[space].next_packet_number {
              return Err(TransportError::PROTOCOL_VIOLATION("unsent packet acked"));
          }
@@ -422,7 +437,7 @@
          let new_largest = {
              let space = &mut self.spaces[space];
              if space.largest_acked_packet.is_none_or(|pn| ack.largest > pn) {
-@@ -1488,16 +1499,67 @@
+@@ -1488,16 +1502,67 @@
          };
  
          // Avoid DoS from unreasonably huge ack ranges by filtering out just the new acks.
@@ -490,7 +505,7 @@
          }
  
          let mut ack_eliciting_acked = false;
-@@ -1694,9 +1756,37 @@
+@@ -1694,9 +1759,37 @@
          let mut lost_mtu_probe = None;
          let in_flight_mtu_probe = self.path.mtud.in_flight_mtu_probe();
          let rtt = self.path.rtt.conservative();
@@ -529,7 +544,7 @@
          let packet_threshold = self.config.packet_threshold as u64;
          let mut size_of_lost_packets = 0u64;
  
-@@ -1709,10 +1799,18 @@
+@@ -1709,10 +1802,18 @@
          let mut prev_packet = None;
          let mut in_persistent_congestion = false;
  
@@ -552,7 +567,7 @@
              if prev_packet != Some(packet.wrapping_sub(1)) {
                  // An intervening packet was acknowledged
                  persistent_congestion_start = None;
-@@ -1722,13 +1820,34 @@
+@@ -1722,13 +1823,34 @@
              // However, we avoid this subtraction as it can panic and there's no
              // saturating equivalent of this substraction operation with a Duration.
              let packet_too_old = now.saturating_duration_since(info.time_sent) >= loss_delay;
@@ -588,7 +603,7 @@
                      size_of_lost_packets += info.size as u64;
                      if info.ack_eliciting && due_to_ack {
                          match persistent_congestion_start {
-@@ -1751,12 +1870,16 @@
+@@ -1751,12 +1873,16 @@
                  }
              } else {
                  let next_loss_time = info.time_sent + loss_delay;
@@ -609,6 +624,57 @@
              }
  
              prev_packet = Some(packet);
+--- a/src/connection/stats.rs
++++ b/src/connection/stats.rs
+@@ -157,6 +157,12 @@
+     pub black_holes_detected: u64,
+     /// Largest UDP payload size the path currently supports
+     pub current_mtu: u16,
++    /// Current bytes in flight on this path (unacknowledged)
++    pub bytes_in_flight: u64,
++    /// Current unsent stream bytes queued in local send buffers (awaiting pacing/cwnd)
++    pub unsent_stream_bytes: u64,
++    /// Congestion controller's estimated bottleneck bandwidth in bytes/sec (0 if unavailable)
++    pub bbr_bw_bytes_per_sec: u64,
+ }
+ 
+ /// Connection statistics
+--- a/src/connection/send_buffer.rs
++++ b/src/connection/send_buffer.rs
+@@ -197,6 +197,11 @@
+         self.unsent != self.offset || !self.retransmits.is_empty()
+     }
+ 
++    /// Bytes queued by the application that have not yet been transmitted for the first time
++    pub(super) fn unsent_bytes(&self) -> u64 {
++        self.offset.saturating_sub(self.unsent)
++    }
++
+     /// Bytes still retained from application writes, including acknowledged data
+     pub(super) fn buffered(&self) -> u64 {
+         (self.unacked_len + self.front_trimmed) as u64
+--- a/src/connection/streams/state.rs
++++ b/src/connection/streams/state.rs
+@@ -409,6 +409,19 @@
+         })
+     }
+ 
++    /// Total unsent stream bytes queued across all pending non-reset send streams
++    pub(crate) fn total_unsent_bytes(&self) -> u64 {
++        let mut total = 0u64;
++        for stream in self.pending.iter() {
++            if let Some(Some(s)) = self.send.get(&stream.id) {
++                if !s.is_reset() {
++                    total = total.saturating_add(s.pending.unsent_bytes());
++                }
++            }
++        }
++        total
++    }
++
+     /// Whether MAX_STREAM_DATA frames could be sent for stream `id`
+     pub(crate) fn can_send_flow_control(&self, id: StreamId) -> bool {
+         self.recv
 --- a/src/congestion/bbr/min_max.rs
 +++ b/src/congestion/bbr/min_max.rs
 @@ -35,6 +35,13 @@
@@ -1627,7 +1693,7 @@
      }
  
      fn on_mtu_update(&mut self, new_mtu: u16) {
-@@ -491,6 +554,14 @@
+@@ -491,6 +554,19 @@
          self.cwnd
      }
  
@@ -1639,10 +1705,15 @@
 +        }
 +    }
 +
++    fn estimated_bandwidth(&self) -> Option<u64> {
++        let bw = self.max_bandwidth.get_estimate();
++        (bw > 0).then_some(bw)
++    }
++
      fn metrics(&self) -> ControllerMetrics {
          ControllerMetrics {
              congestion_window: self.window(),
-@@ -519,9 +590,6 @@
+@@ -519,9 +595,6 @@
  }
  
  impl BbrConfig {
@@ -1652,7 +1723,7 @@
      pub fn initial_window(&mut self, value: u64) -> &mut Self {
          self.initial_window = value;
          self
-@@ -557,26 +625,19 @@
+@@ -557,26 +630,19 @@
          round: u64,
          max_bandwidth: u64,
      ) -> u64 {
@@ -1684,7 +1755,7 @@
          let diff = self.aggregation_epoch_bytes - expected_bytes_acked;
          self.max_ack_height.update_max(round, diff);
          diff
-@@ -585,27 +646,16 @@
+@@ -585,27 +651,16 @@
  
  #[derive(Debug, Clone, Copy, Eq, PartialEq)]
  enum Mode {
@@ -1712,7 +1783,7 @@
      Growth,
  }
  
-@@ -633,19 +683,3 @@
+@@ -633,19 +688,3 @@
  fn calculate_min_window(current_mtu: u64) -> u64 {
      4 * current_mtu
  }
