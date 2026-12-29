@@ -20,8 +20,12 @@ pub const UNI_STRIPE_MAGIC: u8 = 0x31;
 pub const GROUP_ID_LEN: usize = 16;
 const FRAME_HDR_LEN: usize = 12;
 const MAX_FRAME_LEN: usize = 256 * 1024;
-const REORDER_PAUSE_BYTES: usize = 12 * 1024 * 1024;
+const REORDER_PAUSE_BYTES: usize = 8 * 1024 * 1024;
 const MAX_REORDER_BYTES: usize = 32 * 1024 * 1024;
+/// If client reorder buffer stays paused with zero `next_seq` progress for this long
+/// (e.g. secondary lane silently blackholed while primary carries rescued frames),
+/// temporarily unpause primary so rescued `next_seq` frames break the HoL stall.
+const CLIENT_STALL_UNPAUSE_MS: u64 = 600;
 
 /// Only activate secondary-path striping once a stream has delivered at least 256 KiB,
 /// keeping short web/API/interactive flows 100% zero-overhead on their primary path.
@@ -36,7 +40,7 @@ const SEC_LOSS_GRACE_MIN_MS: u64 = 600;
 const SEC_LOSS_GRACE_MAX_MS: u64 = 1100;
 const SEC_RTT_GRACE_MS: u64 = 1000;
 const STATS_REFRESH_SECS: f64 = 0.15;
-const MIN_LOSS_SAMPLE_PKTS: u64 = 24;
+const MIN_LOSS_SAMPLE_PKTS: u64 = 40;
 /// Strict loss gate for single-flow striping: a 64 KiB chunk spans ~50 QUIC packets,
 /// so even 5% loss causes >92% per-chunk retransmission probability and head-of-line stalls
 /// clean sibling lanes inside the client reorder buffer. Admit only cleanly probing lanes
@@ -58,8 +62,12 @@ const MIN_UNSENT_CAP_BYTES: usize = 256 * 1024;
 const MAX_UNSENT_CAP_BYTES: usize = 2 * 1024 * 1024;
 const PACING_SLEEP_MS: u64 = 2;
 /// Zero-copy `Bytes` refcount ring retained per secondary lane for speculative duplicate
-/// rescue onto the clean primary if the secondary is evicted for `high_loss` or closes.
-const RESCUE_MAX_BYTES: usize = 3 * 1024 * 1024;
+/// rescue onto the primary if the secondary suffers `high_loss`, `stall_blackhole`, or closes.
+/// Dynamically sized to cover the lane's live `bytes_in_flight + unsent_bytes` up to 12 MiB
+/// (zero extra payload heap allocation because Quinn's SendBuffer holds the same `Bytes`).
+const RESCUE_MIN_BYTES: usize = 3 * 1024 * 1024;
+const RESCUE_MAX_BYTES: usize = 12 * 1024 * 1024;
+const RESCUE_MAX_AGE_SECS: u64 = 5;
 
 /// Activity window for counting truly concurrent bulk streams on the server.
 /// Idle HTTP/1.1 or HTTP/2 keep-alive connections (even if they previously transferred
@@ -123,6 +131,13 @@ fn sec_loss_grace_duration(sec_rtt_ms: f64) -> Duration {
         .round()
         .clamp(SEC_LOSS_GRACE_MIN_MS as f64, SEC_LOSS_GRACE_MAX_MS as f64) as u64;
     Duration::from_millis(ms)
+}
+
+/// Silent-blackhole detection threshold (ms): if a secondary lane has active unacked
+/// `bytes_in_flight > 0` and receives zero UDP datagrams (ACKs) for 3.5 RTTs (1.2s..2.5s),
+/// evict it immediately as `stall_blackhole` and rescue all unacked frames onto primary.
+fn sec_stall_blackhole_ms(sec_rtt_ms: f64) -> f64 {
+    (sec_rtt_ms * 3.5).clamp(1200.0, 2500.0)
 }
 
 #[derive(Debug, Clone)]
@@ -404,6 +419,7 @@ pub async fn relay_bidi_mp_client(
         let mut last_p_seq: u64 = 0;
         let mut secs: Vec<SecRxLane> = Vec::new();
         let mut rr: usize = 0;
+        let mut last_advance = Instant::now();
 
         loop {
             if p_done && secs.is_empty() {
@@ -417,6 +433,9 @@ pub async fn relay_bidi_mp_client(
             // Only pause lanes strictly ahead of `next_seq + 8` AND strictly ahead of
             // the lowest `last_seq` among all live lanes, guaranteeing the lane carrying
             // `next_seq` is NEVER paused.
+            // Stall watchdog: if `next_seq` makes zero progress for CLIENT_STALL_UNPAUSE_MS
+            // (e.g. a secondary lane silently blackholed while the server rescued missing
+            // frames onto primary), unpause primary so rescued frames flush the buffer.
             let over_hi = reorder.pending_bytes() >= REORDER_PAUSE_BYTES;
             let guard_seq = reorder.next_seq().saturating_add(8);
             let mut min_live_seq = u64::MAX;
@@ -426,7 +445,11 @@ pub async fn relay_bidi_mp_client(
             for s in &secs {
                 min_live_seq = min_live_seq.min(s.last_seq);
             }
-            let pause_p = over_hi && last_p_seq > guard_seq && last_p_seq > min_live_seq;
+            let stall_unpause_p = over_hi
+                && last_advance.elapsed() >= Duration::from_millis(CLIENT_STALL_UNPAUSE_MS)
+                && reorder.pending_bytes() < MAX_REORDER_BYTES.saturating_sub(2 * 1024 * 1024);
+            let pause_p =
+                over_hi && !stall_unpause_p && last_p_seq > guard_seq && last_p_seq > min_live_seq;
 
             enum Event {
                 Frame(StripeFrame),
@@ -434,7 +457,7 @@ pub async fn relay_bidi_mp_client(
                 StateChanged,
             }
 
-            let ev = poll_fn(|cx| {
+            let poll_lanes = poll_fn(|cx| {
                 // Always accept newly attached secondary uni-streams first
                 if !new_sec_closed {
                     match new_sec_rx.poll_recv(cx) {
@@ -495,8 +518,19 @@ pub async fn relay_bidi_mp_client(
                 }
 
                 Poll::Pending
-            })
-            .await;
+            });
+
+            let ev = if pause_p {
+                let deadline = tokio::time::Instant::from_std(
+                    last_advance + Duration::from_millis(CLIENT_STALL_UNPAUSE_MS),
+                );
+                tokio::select! {
+                    e = poll_lanes => e,
+                    _ = tokio::time::sleep_until(deadline) => Event::StateChanged,
+                }
+            } else {
+                poll_lanes.await
+            };
 
             let frame = match ev {
                 Event::Frame(f) => f,
@@ -517,6 +551,9 @@ pub async fn relay_bidi_mp_client(
                     break;
                 }
             };
+            if !ready.is_empty() {
+                last_advance = Instant::now();
+            }
             let mut failed = false;
             for chunk in ready {
                 let len = chunk.len();
@@ -556,6 +593,8 @@ pub struct ServerPathSnapshot {
     pub unsent_bytes: usize,
     pub cwnd_bytes: u64,
     pub bytes_in_flight: u64,
+    /// Milliseconds elapsed without any incoming UDP datagram (ACK) while `bytes_in_flight > 0`.
+    pub stall_ms: f64,
 }
 
 impl ServerPathSnapshot {
@@ -654,6 +693,9 @@ struct ServerPathInner {
     prev_tx_bytes: u64,
     prev_sent_pkts: u64,
     prev_lost_pkts: u64,
+    prev_rx_dgrams: u64,
+    last_rx_progress: Instant,
+    prev_spurious_events: u64,
     ewma_tx_bps: f64,
     ewma_loss: f64,
     last_rtt_ms: f64,
@@ -675,7 +717,7 @@ fn high_loss_cooldown_secs(strikes: u32) -> u64 {
 
 fn should_evict_secondary_for_loss(primary_loss: f64, secondary_loss: f64) -> bool {
     secondary_loss > MAX_KEEP_LOSS_RATE
-        && (secondary_loss >= primary_loss || secondary_loss > 0.15)
+        && (secondary_loss >= primary_loss + 0.03 || secondary_loss > 0.15)
 }
 
 fn decay_idle_loss(loss: f64, dt_secs: f64) -> f64 {
@@ -710,6 +752,9 @@ impl ServerPathStats {
                 prev_tx_bytes: s.udp_tx.bytes,
                 prev_sent_pkts: s.path.sent_packets,
                 prev_lost_pkts: s.path.lost_packets,
+                prev_rx_dgrams: s.udp_rx.datagrams,
+                last_rx_progress: now,
+                prev_spurious_events: s.path.spurious_loss_events,
                 ewma_tx_bps: 40_000_000.0,
                 ewma_loss: 0.0,
                 last_rtt_ms: rtt_ms,
@@ -771,10 +816,26 @@ impl ServerPathStats {
         let now = Instant::now();
         let dt = now.duration_since(g.last_sample).as_secs_f64();
 
+        // Live silent-blackhole tracking: advance `last_rx_progress` whenever any UDP
+        // datagram (ACK/control) arrives or whenever nothing is currently in flight.
+        if s.udp_rx.datagrams > g.prev_rx_dgrams || bytes_in_flight == 0 {
+            g.prev_rx_dgrams = s.udp_rx.datagrams;
+            g.last_rx_progress = now;
+        }
+        let stall_ms = if bytes_in_flight > 0 {
+            now.duration_since(g.last_rx_progress).as_secs_f64() * 1000.0
+        } else {
+            0.0
+        };
+
         if dt >= STATS_REFRESH_SECS {
             let d_tx = s.udp_tx.bytes.saturating_sub(g.prev_tx_bytes);
             let d_sent = s.path.sent_packets.saturating_sub(g.prev_sent_pkts);
             let d_lost = s.path.lost_packets.saturating_sub(g.prev_lost_pkts);
+            let d_spurious = s
+                .path
+                .spurious_loss_events
+                .saturating_sub(g.prev_spurious_events);
             g.prev_tx_bytes = s.udp_tx.bytes;
             g.last_sample = now;
 
@@ -787,36 +848,47 @@ impl ServerPathStats {
                 g.last_rtt_ms = 0.7 * g.last_rtt_ms + 0.3 * rtt_ms;
             }
 
-            // Accumulate sent/lost packets until at least MIN_LOSS_SAMPLE_PKTS (24) packets
-            // have been sent so a single lost/reordered handshake or heartbeat packet never
-            // spikes ewma_loss above MAX_OPEN_LOSS_RATE and locks out striping admission.
+            // Accumulate sent/lost packets until at least MIN_LOSS_SAMPLE_PKTS (40) packets
+            // have been sent so single-packet handshake/jitter blips never spike ewma_loss.
+            // If RACK observed spurious reordering losses in this window, dampen instead of
+            // letting pre-RACK packet_threshold=3 false losses evict a clean reordered lane.
             let inst_loss = if d_sent >= MIN_LOSS_SAMPLE_PKTS {
                 g.prev_sent_pkts = s.path.sent_packets;
                 g.prev_lost_pkts = s.path.lost_packets;
-                let l = (d_lost as f64 / d_sent as f64).clamp(0.0, 1.0);
-                // Moderately faster attack (0.65/0.35) than decay (0.70/0.30): resists
-                // single-tick pre-RACK reordering bursts while still evicting sustained
-                // >=12% loss within ~1s.
-                if l > g.ewma_loss {
-                    g.ewma_loss = 0.65 * g.ewma_loss + 0.35 * l;
-                } else {
-                    g.ewma_loss = 0.70 * g.ewma_loss + 0.30 * l;
-                }
-                if g.high_loss_strikes > 0 {
-                    if g.ewma_loss <= MAX_OPEN_LOSS_RATE && l <= MAX_OPEN_LOSS_RATE {
-                        g.clean_pkts_since_strike =
-                            g.clean_pkts_since_strike.saturating_add(d_sent);
-                        if g.clean_pkts_since_strike >= HIGH_LOSS_CLEAN_RESET_PKTS {
-                            g.high_loss_strikes = 0;
-                            g.clean_pkts_since_strike = 0;
-                            g.cooldown_until = None;
-                        }
-                    } else if l > MAX_KEEP_LOSS_RATE {
-                        g.clean_pkts_since_strike = 0;
+                g.prev_spurious_events = s.path.spurious_loss_events;
+                if d_spurious > 0 {
+                    g.ewma_loss *= 0.60;
+                    if g.ewma_loss < 0.0005 {
+                        g.ewma_loss = 0.0;
                     }
+                    g.ewma_loss
+                } else {
+                    let l = (d_lost as f64 / d_sent as f64).clamp(0.0, 1.0);
+                    if l > g.ewma_loss {
+                        g.ewma_loss = 0.65 * g.ewma_loss + 0.35 * l;
+                    } else {
+                        g.ewma_loss = 0.70 * g.ewma_loss + 0.30 * l;
+                    }
+                    if g.high_loss_strikes > 0 {
+                        if g.ewma_loss <= MAX_OPEN_LOSS_RATE && l <= MAX_OPEN_LOSS_RATE {
+                            g.clean_pkts_since_strike =
+                                g.clean_pkts_since_strike.saturating_add(d_sent);
+                            if g.clean_pkts_since_strike >= HIGH_LOSS_CLEAN_RESET_PKTS {
+                                g.high_loss_strikes = 0;
+                                g.clean_pkts_since_strike = 0;
+                                g.cooldown_until = None;
+                            }
+                        } else if l > MAX_KEEP_LOSS_RATE {
+                            g.clean_pkts_since_strike = 0;
+                        }
+                    }
+                    l
                 }
-                l
             } else {
+                if d_spurious > 0 {
+                    g.prev_spurious_events = s.path.spurious_loss_events;
+                    g.ewma_loss *= 0.60;
+                }
                 if dt >= 2.0 && d_lost == 0 {
                     g.ewma_loss = decay_idle_loss(g.ewma_loss, dt);
                     if g.high_loss_strikes > 0
@@ -868,13 +940,14 @@ impl ServerPathStats {
             unsent_bytes,
             cwnd_bytes,
             bytes_in_flight,
+            stall_ms,
         }
     }
 }
 
 /// Bounded zero-copy ring of recently dispatched frames on a secondary lane.
-/// Enables instant duplicate rescue onto the clean primary if the secondary is
-/// evicted due to sudden `high_loss` or connection closure.
+/// Enables instant duplicate rescue onto the primary if the secondary is
+/// evicted due to sudden `high_loss`, `stall_blackhole`, or connection closure.
 struct RecentSentRing {
     frames: VecDeque<(Instant, StripeFrame, usize)>,
     total_bytes: usize,
@@ -888,11 +961,12 @@ impl RecentSentRing {
         }
     }
 
-    fn push(&mut self, frame: StripeFrame, len: usize, now: Instant, max_age: Duration) {
+    fn push(&mut self, frame: StripeFrame, len: usize, now: Instant, max_bytes: usize, max_age: Duration) {
         self.prune(now, max_age);
         self.frames.push_back((now, frame, len));
         self.total_bytes += len;
-        while self.total_bytes > RESCUE_MAX_BYTES && self.frames.len() > 1 {
+        let cap = max_bytes.clamp(RESCUE_MIN_BYTES, RESCUE_MAX_BYTES);
+        while self.total_bytes > cap && self.frames.len() > 1 {
             if let Some((_, _, sz)) = self.frames.pop_front() {
                 self.total_bytes = self.total_bytes.saturating_sub(sz);
             }
@@ -1326,6 +1400,7 @@ pub async fn relay_bidi_mp_server(
                             while i < secs.len() {
                                 let ss = sec_snaps[i];
                                 let conn_closed = secs[i].peer.conn.close_reason().is_some();
+                                let stall_drop = ss.stall_ms >= sec_stall_blackhole_ms(ss.rtt_ms);
                                 let loss_bad =
                                     should_evict_secondary_for_loss(ps.loss_rate, ss.loss_rate);
                                 let rtt_limit = sibling_rtt_evict_limit_ms(
@@ -1355,9 +1430,16 @@ pub async fn relay_bidi_mp_server(
                                     false
                                 };
 
-                                if conn_closed || !cur_allow_stripe || loss_drop || rtt_drop {
+                                if conn_closed
+                                    || stall_drop
+                                    || !cur_allow_stripe
+                                    || loss_drop
+                                    || rtt_drop
+                                {
                                     let reason = if conn_closed {
                                         "sibling_closed"
+                                    } else if stall_drop {
+                                        "stall_blackhole"
                                     } else if !cur_allow_stripe {
                                         "multi_bulk_yield"
                                     } else if loss_drop {
@@ -1367,26 +1449,35 @@ pub async fn relay_bidi_mp_server(
                                     };
                                     let mut old = secs.swap_remove(i);
                                     sec_snaps.swap_remove(i);
-                                    let cd_note = if reason == "high_loss" {
-                                        format!(
-                                            " cd={}s",
-                                            old.peer.stats.record_high_loss_eviction()
-                                        )
-                                    } else {
-                                        String::new()
-                                    };
+                                    let cd_note =
+                                        if reason == "high_loss" || reason == "stall_blackhole" {
+                                            format!(
+                                                " cd={}s",
+                                                old.peer.stats.record_high_loss_eviction()
+                                            )
+                                        } else {
+                                            String::new()
+                                        };
 
-                                    // Speculative duplicate rescue onto healthy primary when a
-                                    // secondary drops due to sudden high loss or closure, clearing
-                                    // client reorder HoL stalls in 1 primary RTT.
+                                    // Speculative duplicate rescue onto primary when a secondary
+                                    // drops due to silent blackhole, closure, or sudden high loss,
+                                    // clearing client reorder HoL stalls in 1 primary RTT.
                                     let mut rescued = 0usize;
-                                    if (reason == "high_loss" || reason == "sibling_closed")
-                                        && ps.loss_rate <= MAX_OPEN_LOSS_RATE
-                                        && primary_conn.close_reason().is_none()
-                                    {
-                                        let rescue_age = Duration::from_secs_f64(
-                                            (ss.rtt_ms * 1.5 / 1000.0).clamp(0.45, 1.20),
-                                        );
+                                    let should_rescue = match reason {
+                                        "stall_blackhole" | "sibling_closed" => true,
+                                        "high_loss" => ps.loss_rate <= MAX_KEEP_LOSS_RATE,
+                                        _ => false,
+                                    };
+                                    if should_rescue && primary_conn.close_reason().is_none() {
+                                        let rescue_age = if reason == "stall_blackhole"
+                                            || reason == "sibling_closed"
+                                        {
+                                            Duration::from_secs(RESCUE_MAX_AGE_SECS)
+                                        } else {
+                                            Duration::from_secs_f64(
+                                                (ss.rtt_ms * 2.0 / 1000.0).clamp(0.60, 2.00),
+                                            )
+                                        };
                                         for (rf, rsz) in
                                             old.recent_sent.drain_frames(Instant::now(), rescue_age)
                                         {
@@ -1456,7 +1547,7 @@ pub async fn relay_bidi_mp_server(
                                 } else {
                                     let s_idx = chosen - 1;
                                     let rescue_copy = f.clone();
-                                    let sec_rtt_ms = sec_snaps[s_idx].rtt_ms;
+                                    let sec_snap = sec_snaps[s_idx];
                                     secs[s_idx].peer.stats.add_queued(len);
                                     if let Err(send_err) = secs[s_idx].tx.send(f).await {
                                         // Secondary failed mid-stream: rescue recent frames & resend on primary!
@@ -1467,12 +1558,9 @@ pub async fn relay_bidi_mp_server(
                                         tokio::spawn(async move {
                                             let _ = old.task.await;
                                         });
-                                        if ps.loss_rate <= MAX_OPEN_LOSS_RATE
-                                            && primary_conn.close_reason().is_none()
-                                        {
-                                            let rescue_age = Duration::from_secs_f64(
-                                                (sec_rtt_ms * 1.5 / 1000.0).clamp(0.45, 1.20),
-                                            );
+                                        if primary_conn.close_reason().is_none() {
+                                            let rescue_age =
+                                                Duration::from_secs(RESCUE_MAX_AGE_SECS);
                                             for (rf, rsz) in old
                                                 .recent_sent
                                                 .drain_frames(Instant::now(), rescue_age)
@@ -1494,14 +1582,18 @@ pub async fn relay_bidi_mp_server(
                                         }
                                         break 'dispatch;
                                     } else {
-                                        let max_age = Duration::from_secs_f64(
-                                            (sec_rtt_ms * 1.5 / 1000.0).clamp(0.45, 1.20),
-                                        );
+                                        // Size zero-copy rescue ring to cover all currently unacked
+                                        // bytes on this secondary (`in_flight + unsent + 1 MiB`) so
+                                        // even a 100% silent blackhole rescues every trapped frame.
+                                        let target_bytes = (sec_snap.bytes_in_flight as usize)
+                                            .saturating_add(sec_snap.unsent_bytes)
+                                            .saturating_add(1024 * 1024);
                                         secs[s_idx].recent_sent.push(
                                             rescue_copy,
                                             len,
                                             Instant::now(),
-                                            max_age,
+                                            target_bytes,
+                                            Duration::from_secs(RESCUE_MAX_AGE_SECS),
                                         );
                                         break 'dispatch;
                                     }
@@ -1595,6 +1687,7 @@ mod tests {
             unsent_bytes,
             cwnd_bytes: 1024 * 1024,
             bytes_in_flight: 1024 * 1024,
+            stall_ms: 0.0,
         }
     }
 
@@ -1782,13 +1875,20 @@ mod tests {
                 },
                 payload.len(),
                 t0 + Duration::from_millis(seq * 10),
+                4 * 1024 * 1024,
                 max_age,
             );
         }
-        assert!(ring.total_bytes <= RESCUE_MAX_BYTES);
+        assert!(ring.total_bytes <= 4 * 1024 * 1024);
+        assert!(ring.total_bytes >= RESCUE_MIN_BYTES);
         // After max_age expires, drain returns empty
         let drained = ring.drain_frames(t0 + Duration::from_secs(2), max_age);
         assert!(drained.is_empty());
+
+        // Silent blackhole threshold scales cleanly with RTT (1.2s..2.5s)
+        assert_eq!(sec_stall_blackhole_ms(100.0), 1200.0);
+        assert_eq!(sec_stall_blackhole_ms(350.0), 1225.0);
+        assert_eq!(sec_stall_blackhole_ms(900.0), 2500.0);
     }
 
     #[test]
@@ -1860,6 +1960,8 @@ mod tests {
 
         // Clean primary (0.5%) + lossy secondary (9%) -> evict secondary
         assert!(should_evict_secondary_for_loss(0.005, 0.09));
+        // Comparable loss on both paths (primary 7%, secondary 9%) -> keep secondary
+        assert!(!should_evict_secondary_for_loss(0.07, 0.09));
         // Lossy primary (20%) + cleaner secondary (9%) -> keep secondary so traffic avoids primary
         assert!(!should_evict_secondary_for_loss(0.20, 0.09));
         // Severe secondary loss (>15%) -> evict regardless to prevent reorder stalls

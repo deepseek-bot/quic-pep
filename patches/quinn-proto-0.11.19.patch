@@ -437,7 +437,7 @@
          let new_largest = {
              let space = &mut self.spaces[space];
              if space.largest_acked_packet.is_none_or(|pn| ack.largest > pn) {
-@@ -1488,16 +1502,67 @@
+@@ -1488,16 +1502,69 @@
          };
  
          // Avoid DoS from unreasonably huge ack ranges by filtering out just the new acks.
@@ -469,6 +469,8 @@
 +            sp.record_rack_sample(now, obs_reo, obs_rtt);
 +            sp.clear_recent_pkt_lost();
 +            sp.rack_until = Some(now + RACK_HOLD_DURATION);
++            self.stats.path.spurious_loss_events =
++                self.stats.path.spurious_loss_events.saturating_add(1);
 +        }
  
          if newly_acked.is_empty() {
@@ -505,7 +507,7 @@
          }
  
          let mut ack_eliciting_acked = false;
-@@ -1694,9 +1759,37 @@
+@@ -1694,9 +1761,37 @@
          let mut lost_mtu_probe = None;
          let in_flight_mtu_probe = self.path.mtud.in_flight_mtu_probe();
          let rtt = self.path.rtt.conservative();
@@ -544,7 +546,7 @@
          let packet_threshold = self.config.packet_threshold as u64;
          let mut size_of_lost_packets = 0u64;
  
-@@ -1709,10 +1802,18 @@
+@@ -1709,10 +1804,18 @@
          let mut prev_packet = None;
          let mut in_persistent_congestion = false;
  
@@ -567,7 +569,7 @@
              if prev_packet != Some(packet.wrapping_sub(1)) {
                  // An intervening packet was acknowledged
                  persistent_congestion_start = None;
-@@ -1722,13 +1823,34 @@
+@@ -1722,13 +1825,34 @@
              // However, we avoid this subtraction as it can panic and there's no
              // saturating equivalent of this substraction operation with a Duration.
              let packet_too_old = now.saturating_duration_since(info.time_sent) >= loss_delay;
@@ -603,7 +605,7 @@
                      size_of_lost_packets += info.size as u64;
                      if info.ack_eliciting && due_to_ack {
                          match persistent_congestion_start {
-@@ -1751,12 +1873,16 @@
+@@ -1751,12 +1875,16 @@
                  }
              } else {
                  let next_loss_time = info.time_sent + loss_delay;
@@ -626,7 +628,7 @@
              prev_packet = Some(packet);
 --- a/src/connection/stats.rs
 +++ b/src/connection/stats.rs
-@@ -157,6 +157,12 @@
+@@ -157,6 +157,14 @@
      pub black_holes_detected: u64,
      /// Largest UDP payload size the path currently supports
      pub current_mtu: u16,
@@ -636,6 +638,8 @@
 +    pub unsent_stream_bytes: u64,
 +    /// Congestion controller's estimated bottleneck bandwidth in bytes/sec (0 if unavailable)
 +    pub bbr_bw_bytes_per_sec: u64,
++    /// Number of ACKs that revealed spurious packet losses caused by packet reordering (RACK)
++    pub spurious_loss_events: u64,
  }
  
  /// Connection statistics
