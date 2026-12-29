@@ -25,7 +25,7 @@ const MAX_REORDER_BYTES: usize = 32 * 1024 * 1024;
 /// If client reorder buffer stays paused with zero `next_seq` progress for this long
 /// (e.g. secondary lane silently blackholed while primary carries rescued frames),
 /// temporarily unpause primary so rescued `next_seq` frames break the HoL stall.
-const CLIENT_STALL_UNPAUSE_MS: u64 = 600;
+const CLIENT_STALL_UNPAUSE_MS: u64 = 400;
 
 /// Only activate secondary-path striping once a stream has delivered at least 256 KiB,
 /// keeping short web/API/interactive flows 100% zero-overhead on their primary path.
@@ -420,6 +420,7 @@ pub async fn relay_bidi_mp_client(
         let mut secs: Vec<SecRxLane> = Vec::new();
         let mut rr: usize = 0;
         let mut last_advance = Instant::now();
+        let mut p_rescuing = false;
 
         loop {
             if p_done && secs.is_empty() {
@@ -435,8 +436,14 @@ pub async fn relay_bidi_mp_client(
             // `next_seq` is NEVER paused.
             // Stall watchdog: if `next_seq` makes zero progress for CLIENT_STALL_UNPAUSE_MS
             // (e.g. a secondary lane silently blackholed while the server rescued missing
-            // frames onto primary), unpause primary so rescued frames flush the buffer.
+            // frames onto primary), unpause primary; once rescued frames arrive (`seq < last_p_seq`
+            // or primary advances `next_seq`), stay in continuous `p_rescuing` drain mode so
+            // all rescued frames flush at full line rate instead of pausing after every frame.
             let over_hi = reorder.pending_bytes() >= REORDER_PAUSE_BYTES;
+            let hard_cap = MAX_REORDER_BYTES.saturating_sub(2 * 1024 * 1024);
+            if !over_hi || reorder.pending_bytes() >= hard_cap {
+                p_rescuing = false;
+            }
             let guard_seq = reorder.next_seq().saturating_add(8);
             let mut min_live_seq = u64::MAX;
             if !p_done {
@@ -446,13 +453,18 @@ pub async fn relay_bidi_mp_client(
                 min_live_seq = min_live_seq.min(s.last_seq);
             }
             let stall_unpause_p = over_hi
-                && last_advance.elapsed() >= Duration::from_millis(CLIENT_STALL_UNPAUSE_MS)
-                && reorder.pending_bytes() < MAX_REORDER_BYTES.saturating_sub(2 * 1024 * 1024);
+                && (p_rescuing
+                    || last_advance.elapsed() >= Duration::from_millis(CLIENT_STALL_UNPAUSE_MS))
+                && reorder.pending_bytes() < hard_cap;
             let pause_p =
                 over_hi && !stall_unpause_p && last_p_seq > guard_seq && last_p_seq > min_live_seq;
 
             enum Event {
-                Frame(StripeFrame),
+                Frame {
+                    frame: StripeFrame,
+                    from_primary: bool,
+                    is_rescue: bool,
+                },
                 PrimaryDone,
                 StateChanged,
             }
@@ -476,10 +488,19 @@ pub async fn relay_bidi_mp_client(
                 if !p_done && !pause_p {
                     match p_rx.poll_recv(cx) {
                         Poll::Ready(Some(f)) => {
-                            if let StripeFrame::Chunk { seq, .. } = &f {
-                                last_p_seq = last_p_seq.max(*seq);
-                            }
-                            return Poll::Ready(Event::Frame(f));
+                            let is_rescue = match &f {
+                                StripeFrame::Chunk { seq, .. } => {
+                                    let regressed = *seq < last_p_seq;
+                                    last_p_seq = last_p_seq.max(*seq);
+                                    regressed
+                                }
+                                StripeFrame::Eof { .. } => false,
+                            };
+                            return Poll::Ready(Event::Frame {
+                                frame: f,
+                                from_primary: true,
+                                is_rescue,
+                            });
                         }
                         Poll::Ready(None) => {
                             p_done = true;
@@ -506,7 +527,11 @@ pub async fn relay_bidi_mp_client(
                                     secs[idx].last_seq = secs[idx].last_seq.max(*seq);
                                 }
                                 rr = idx.wrapping_add(1);
-                                return Poll::Ready(Event::Frame(f));
+                                return Poll::Ready(Event::Frame {
+                                    frame: f,
+                                    from_primary: false,
+                                    is_rescue: false,
+                                });
                             }
                             Poll::Ready(None) => {
                                 secs.swap_remove(idx);
@@ -532,8 +557,12 @@ pub async fn relay_bidi_mp_client(
                 poll_lanes.await
             };
 
-            let frame = match ev {
-                Event::Frame(f) => f,
+            let (frame, from_primary, is_rescue) = match ev {
+                Event::Frame {
+                    frame,
+                    from_primary,
+                    is_rescue,
+                } => (frame, from_primary, is_rescue),
                 Event::PrimaryDone => {
                     if reorder.is_eof() {
                         let _ = tcp_w.shutdown().await;
@@ -553,6 +582,16 @@ pub async fn relay_bidi_mp_client(
             };
             if !ready.is_empty() {
                 last_advance = Instant::now();
+            }
+            if from_primary {
+                if is_rescue || (stall_unpause_p && !ready.is_empty()) {
+                    p_rescuing = true;
+                } else if !is_rescue
+                    && ready.is_empty()
+                    && reorder.pending_bytes() >= REORDER_PAUSE_BYTES
+                {
+                    p_rescuing = false;
+                }
             }
             let mut failed = false;
             for chunk in ready {
@@ -593,8 +632,10 @@ pub struct ServerPathSnapshot {
     pub unsent_bytes: usize,
     pub cwnd_bytes: u64,
     pub bytes_in_flight: u64,
-    /// Milliseconds elapsed without any incoming UDP datagram (ACK) while `bytes_in_flight > 0`.
+    /// Milliseconds elapsed without any newly acknowledged downlink bytes while `bytes_in_flight > 0`.
     pub stall_ms: f64,
+    /// Cumulative RACK spurious loss events observed on this path.
+    pub spurious_events: u64,
 }
 
 impl ServerPathSnapshot {
@@ -847,7 +888,7 @@ impl ServerPathStats {
                 g.last_spurious_at = Some(now);
                 // Spurious reordering losses just arrived late: strongly dampen recent
                 // pre-RACK loss inflation so clean reordered lanes are not falsely evicted.
-                g.ewma_loss *= 0.35;
+                g.ewma_loss *= 0.25;
                 if g.ewma_loss < 0.0005 {
                     g.ewma_loss = 0.0;
                 }
@@ -863,7 +904,7 @@ impl ServerPathStats {
             }
 
             let recent_spurious = g.last_spurious_at.map_or(false, |t| {
-                now.duration_since(t) <= Duration::from_secs_f64((g.last_rtt_ms * 2.5 / 1000.0).clamp(0.5, 1.5))
+                now.duration_since(t) <= Duration::from_secs_f64((g.last_rtt_ms * 3.0 / 1000.0).clamp(0.8, 2.0))
             });
 
             // Accumulate sent/lost packets until at least MIN_LOSS_SAMPLE_PKTS (40) packets
@@ -954,6 +995,7 @@ impl ServerPathStats {
             cwnd_bytes,
             bytes_in_flight,
             stall_ms,
+            spurious_events: s.path.spurious_loss_events,
         }
     }
 }
@@ -1564,7 +1606,7 @@ pub async fn relay_bidi_mp_server(
                                         String::new()
                                     };
                                     eprintln!(
-                                        "INFO mp-stripe dropped secondary (uid={} reason={} lanes={}/{} p_rtt={:.0}ms s_rtt={:.0}ms loss={:.1}%{}{})",
+                                        "INFO mp-stripe dropped secondary (uid={} reason={} lanes={}/{} p_rtt={:.0}ms s_rtt={:.0}ms loss={:.1}% spurious={}{}{})",
                                         uid,
                                         reason,
                                         secs.len() + 1,
@@ -1572,6 +1614,7 @@ pub async fn relay_bidi_mp_server(
                                         ps.rtt_ms,
                                         ss.rtt_ms,
                                         ss.loss_rate * 100.0,
+                                        ss.spurious_events,
                                         cd_note,
                                         rescue_note
                                     );
@@ -1756,6 +1799,7 @@ mod tests {
             cwnd_bytes: 1024 * 1024,
             bytes_in_flight: 1024 * 1024,
             stall_ms: 0.0,
+            spurious_events: 0,
         }
     }
 

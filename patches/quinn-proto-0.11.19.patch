@@ -63,7 +63,7 @@
  }
  
  impl PacketSpace {
-@@ -97,7 +113,84 @@
+@@ -97,7 +113,82 @@
              ping_pending: false,
              immediate_ack_pending: false,
              sent_with_keys: 0,
@@ -81,34 +81,32 @@
 +        }
 +    }
 +
++    /// Consumes matching recently-lost packet entries contained in `range`, returning
++    /// `(oldest_sent, matched_count)`. Only clears matched slots so older delayed packets
++    /// still in flight remain tracked and calibrate `obs_reo`/`obs_rtt` when they arrive.
 +    #[inline]
-+    pub(super) fn clear_recent_pkt_lost(&mut self) {
-+        self.recent_pkt_lost_idx = 0;
-+        self.recent_pkt_lost_len = 0;
-+        self.last_recorded_lost_sent = None;
-+    }
-+
-+    /// Returns the oldest `time_sent` among recently-lost packets contained in `range`.
-+    #[inline]
-+    pub(super) fn ack_range_oldest_recent_lost(
-+        &self,
++    pub(super) fn take_ack_range_spurious(
++        &mut self,
 +        range: &std::ops::RangeInclusive<u64>,
-+    ) -> Option<Instant> {
++    ) -> (Option<Instant>, u64) {
 +        let len = self.recent_pkt_lost_len as usize;
 +        let mut oldest: Option<Instant> = None;
-+        for &(pn, sent_opt) in &self.recent_pkt_lost[..len] {
-+            if range.contains(&pn) {
-+                if let Some(sent) = sent_opt {
++        let mut matched: u64 = 0;
++        for slot in &mut self.recent_pkt_lost[..len] {
++            if let Some(sent) = slot.1 {
++                if range.contains(&slot.0) {
 +                    oldest = Some(oldest.map_or(sent, |cur| cur.min(sent)));
++                    matched += 1;
++                    slot.1 = None;
 +                }
 +            }
 +        }
-+        oldest
++        (oldest, matched)
 +    }
 +
 +    #[inline]
 +    pub(super) fn record_rack_sample(&mut self, now: Instant, obs_reo: Duration, obs_rtt: Duration) {
-+        const BUCKET_DUR: Duration = Duration::from_millis(2500);
++        const BUCKET_DUR: Duration = Duration::from_millis(4000);
 +        match self.rack_bucket_start {
 +            None => {
 +                self.rack_bucket_start = Some(now);
@@ -149,7 +147,7 @@
      }
  
      /// Queue data for a tail loss probe (or anti-amplification deadlock prevention) packet
-@@ -467,25 +560,25 @@
+@@ -467,25 +558,25 @@
  ///     ^        ^ ^
  /// window highest next
  /// ```
@@ -186,7 +184,7 @@
      }
  
      /// Highest packet number authenticated.
-@@ -497,25 +590,32 @@
+@@ -497,25 +588,32 @@
      ///
      /// Returns whether the packet might be a duplicate.
      pub(super) fn insert(&mut self, packet: u64) -> bool {
@@ -235,7 +233,7 @@
          } else {
              // Left of window
              true
-@@ -528,51 +628,29 @@
+@@ -528,51 +626,29 @@
      fn smallest_missing_in_interval(&self, lower_bound: u64, upper_bound: u64) -> Option<u64> {
          debug_assert!(lower_bound <= upper_bound);
          debug_assert!(upper_bound <= self.highest());
@@ -308,7 +306,7 @@
      }
  
      /// Returns true if there are any missing packets between the provided interval
-@@ -921,7 +999,7 @@
+@@ -921,7 +997,7 @@
  }
  
  /// Ensures we can always fit all our ACKs in a single minimum-MTU packet with room to spare
@@ -317,7 +315,7 @@
  
  #[cfg(test)]
  mod test {
-@@ -932,32 +1010,28 @@
+@@ -932,32 +1008,28 @@
          let mut dedup = Dedup::new();
          assert!(!dedup.insert(0));
          assert_eq!(dedup.next, 1);
@@ -355,7 +353,7 @@
      }
  
      #[test]
-@@ -974,13 +1048,13 @@
+@@ -974,13 +1046,13 @@
      #[test]
      fn jump() {
          let mut dedup = Dedup::new();
@@ -372,7 +370,7 @@
      }
  
      #[test]
-@@ -1040,13 +1114,16 @@
+@@ -1040,13 +1112,16 @@
  
          dedup.insert(170);
          dedup.insert(172);
@@ -437,23 +435,26 @@
          let new_largest = {
              let space = &mut self.spaces[space];
              if space.largest_acked_packet.is_none_or(|pn| ack.largest > pn) {
-@@ -1488,16 +1502,69 @@
+@@ -1488,16 +1502,80 @@
          };
  
          // Avoid DoS from unreasonably huge ack ranges by filtering out just the new acks.
 +        // Also scan raw ACK ranges (before sent_packets filtering) for spurious loss of
 +        // packets previously declared lost (which were already removed from sent_packets).
 +        // O(<=64) integer range checks per ACK range, zero DoS risk.
-+        const RACK_HOLD_DURATION: Duration = Duration::from_secs(5);
++        const RACK_HOLD_DURATION: Duration = Duration::from_secs(8);
 +        let use_rack = space == SpaceId::Data;
 +        let mut oldest_spurious_sent: Option<Instant> = None;
++        let mut spurious_matched: u64 = 0;
          let mut newly_acked = ArrayRangeSet::new();
          for range in ack.iter() {
              self.packet_number_filter.check_ack(space, range.clone())?;
 +            if use_rack {
-+                if let Some(sent) = self.spaces[space].ack_range_oldest_recent_lost(&range) {
++                let (sent_opt, cnt) = self.spaces[space].take_ack_range_spurious(&range);
++                if let Some(sent) = sent_opt {
 +                    oldest_spurious_sent =
 +                        Some(oldest_spurious_sent.map_or(sent, |cur| cur.min(sent)));
++                    spurious_matched = spurious_matched.saturating_add(cnt);
 +                }
 +            }
              for (&pn, _) in self.spaces[space].sent_packets.range(range) {
@@ -461,16 +462,21 @@
              }
          }
 +        if let Some(spurious_sent) = oldest_spurious_sent {
++            let base_rtt = self.path.rtt.conservative();
 +            let sp = &mut self.spaces[space];
++            let obs_rtt = now.saturating_duration_since(spurious_sent);
++            let rtt_excess = obs_rtt.saturating_sub(base_rtt);
 +            let obs_reo = sp
 +                .largest_acked_packet_sent
-+                .saturating_duration_since(spurious_sent);
-+            let obs_rtt = now.saturating_duration_since(spurious_sent);
++                .saturating_duration_since(spurious_sent)
++                .max(rtt_excess);
 +            sp.record_rack_sample(now, obs_reo, obs_rtt);
-+            sp.clear_recent_pkt_lost();
 +            sp.rack_until = Some(now + RACK_HOLD_DURATION);
-+            self.stats.path.spurious_loss_events =
-+                self.stats.path.spurious_loss_events.saturating_add(1);
++            self.stats.path.spurious_loss_events = self
++                .stats
++                .path
++                .spurious_loss_events
++                .saturating_add(spurious_matched.max(1));
 +        }
  
          if newly_acked.is_empty() {
@@ -479,7 +485,7 @@
 +
 +        // Renew RACK hold window and continuously calibrate observed reordering delay/RTT
 +        // while out-of-order packets continue arriving. Auto-expires back to packet_threshold=3
-+        // after 5s of clean in-order delivery.
++        // after 8s of clean in-order delivery.
 +        if use_rack {
 +            if let (Some(until), Some(prev_largest)) =
 +                (self.spaces[space].rack_until, prev_largest_acked)
@@ -490,11 +496,14 @@
 +                        if min_pn.saturating_add(pkt_thresh) <= prev_largest {
 +                            if let Some(info) = self.spaces[space].sent_packets.get(&min_pn) {
 +                                let min_sent = info.time_sent;
++                                let base_rtt = self.path.rtt.conservative();
 +                                let sp = &mut self.spaces[space];
++                                let obs_rtt = now.saturating_duration_since(min_sent);
++                                let rtt_excess = obs_rtt.saturating_sub(base_rtt);
 +                                let obs_reo = sp
 +                                    .largest_acked_packet_sent
-+                                    .saturating_duration_since(min_sent);
-+                                let obs_rtt = now.saturating_duration_since(min_sent);
++                                    .saturating_duration_since(min_sent)
++                                    .max(rtt_excess);
 +                                sp.record_rack_sample(now, obs_reo, obs_rtt);
 +                                sp.rack_until = Some(now + RACK_HOLD_DURATION);
 +                            }
@@ -507,7 +516,7 @@
          }
  
          let mut ack_eliciting_acked = false;
-@@ -1512,6 +1579,8 @@
+@@ -1512,6 +1590,8 @@
                      self.spaces[space].pending_acks.subtract_below(acked);
                  }
                  ack_eliciting_acked |= info.ack_eliciting;
@@ -516,7 +525,7 @@
  
                  // Notify MTU discovery that a packet was acked, because it might be an MTU probe
                  let mtu_updated = self.path.mtud.on_acked(space, packet, info.size);
-@@ -1694,9 +1763,37 @@
+@@ -1694,9 +1774,37 @@
          let mut lost_mtu_probe = None;
          let in_flight_mtu_probe = self.path.mtud.in_flight_mtu_probe();
          let rtt = self.path.rtt.conservative();
@@ -531,16 +540,16 @@
 +            // bufferbloat never slows real loss recovery) and apply RFC 8985 send-time
 +            // reordering detection (`largest_acked_sent - info.time_sent >= rack_reo_wnd`).
 +            let obs_rtt = self.spaces[pn_space].rack_max_rtt();
-+            let rtt_floor = obs_rtt.saturating_add((obs_rtt / 8).max(Duration::from_millis(20)));
-+            let max_rack_delay = base_loss_delay.saturating_add(Duration::from_millis(180));
++            let rtt_floor = obs_rtt.saturating_add((obs_rtt / 8).max(Duration::from_millis(25)));
++            let max_rack_delay = base_loss_delay.saturating_add(Duration::from_millis(240));
 +            let eff_loss_delay = cmp::max(base_loss_delay, rtt_floor.min(max_rack_delay))
 +                .min(Duration::from_secs(2));
 +            let min_reo = (self.path.rtt.get() / 4)
 +                .clamp(Duration::from_millis(15), Duration::from_millis(75));
 +            let obs_reo = self.spaces[pn_space].rack_max_reo();
 +            let reo_margin =
-+                (obs_reo / 4).clamp(Duration::from_millis(20), Duration::from_millis(50));
-+            let max_reo_cap = eff_loss_delay.min(Duration::from_millis(240));
++                (obs_reo / 3).clamp(Duration::from_millis(35), Duration::from_millis(80));
++            let max_reo_cap = eff_loss_delay.min(Duration::from_millis(300));
 +            let eff_reo_wnd = obs_reo
 +                .saturating_add(reo_margin)
 +                .max(min_reo)
@@ -555,7 +564,7 @@
          let packet_threshold = self.config.packet_threshold as u64;
          let mut size_of_lost_packets = 0u64;
  
-@@ -1709,10 +1806,18 @@
+@@ -1709,10 +1817,18 @@
          let mut prev_packet = None;
          let mut in_persistent_congestion = false;
  
@@ -578,7 +587,7 @@
              if prev_packet != Some(packet.wrapping_sub(1)) {
                  // An intervening packet was acknowledged
                  persistent_congestion_start = None;
-@@ -1722,13 +1827,34 @@
+@@ -1722,13 +1838,34 @@
              // However, we avoid this subtraction as it can panic and there's no
              // saturating equivalent of this substraction operation with a Duration.
              let packet_too_old = now.saturating_duration_since(info.time_sent) >= loss_delay;
@@ -614,7 +623,7 @@
                      size_of_lost_packets += info.size as u64;
                      if info.ack_eliciting && due_to_ack {
                          match persistent_congestion_start {
-@@ -1751,12 +1877,16 @@
+@@ -1751,12 +1888,16 @@
                  }
              } else {
                  let next_loss_time = info.time_sent + loss_delay;
