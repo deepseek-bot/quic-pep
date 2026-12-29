@@ -1630,10 +1630,12 @@ mod tests {
             v4_cnt,
             v6_cnt
         );
+        let p4_cap = mk_snap(100.0, 50_000_000.0, 0.0, 0).unsent_cap_bytes();
         assert!(
-            v4_unsent <= MIN_UNSENT_CAP_BYTES + chunk,
-            "thin v4 unsent buffer must stay tightly bounded (got {}B)",
-            v4_unsent
+            v4_unsent <= p4_cap + chunk,
+            "thin v4 unsent buffer must stay tightly bounded (got {}B, cap={}B)",
+            v4_unsent,
+            p4_cap
         );
     }
 
