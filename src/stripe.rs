@@ -32,9 +32,11 @@ const STRIPE_ACTIVATE_BYTES: usize = 256 * 1024;
 /// minimal reorder memory (~delta_OWD * fast_bw).
 /// Override via `QUIC_PEP_STRIPE_MAX_RTT_DIFF_MS` on the server without recompiling.
 const DEFAULT_MAX_SIBLING_RTT_DIFF_MS: f64 = 400.0;
-const SEC_LOSS_GRACE_MS: u64 = 450;
+const SEC_LOSS_GRACE_MIN_MS: u64 = 600;
+const SEC_LOSS_GRACE_MAX_MS: u64 = 1100;
 const SEC_RTT_GRACE_MS: u64 = 1000;
 const STATS_REFRESH_SECS: f64 = 0.15;
+const MIN_LOSS_SAMPLE_PKTS: u64 = 24;
 /// Strict loss gate for single-flow striping: a 64 KiB chunk spans ~50 QUIC packets,
 /// so even 5% loss causes >92% per-chunk retransmission probability and head-of-line stalls
 /// clean sibling lanes inside the client reorder buffer. Admit only cleanly probing lanes
@@ -89,11 +91,38 @@ fn close_sibling_rtt_diff_ms(open_ms: f64, fastest_rtt_ms: f64) -> f64 {
         0.0
     } else {
         // Hysteresis above admission threshold + proportional cellular queueing tolerance
-        // so clean 0%-loss high-RTT siblings never flap-evict under normal jitter.
-        (open_ms * 1.5)
-            .max(open_ms + 120.0)
-            .max(fastest_rtt_ms * 0.50)
+        // so clean 0%-loss high-RTT siblings never flap-evict under normal jitter/ProbeUP.
+        (open_ms * 1.75)
+            .max(open_ms + 250.0)
+            .max(fastest_rtt_ms * 0.60)
     }
+}
+
+/// Compute per-lane RTT eviction limit. Clean low-loss lanes whose propagation baseline
+/// (`min_rtt_ms`) is within the admission window are allowed normal BBR cwnd_gain=2.0
+/// ProbeUP/Startup queueing (`2.1 * min_rtt + 120ms`) without false `high_rtt` eviction.
+fn sibling_rtt_evict_limit_ms(
+    fastest_rtt_ms: f64,
+    open_ms: f64,
+    eff_open_diff_ms: f64,
+    ss: &ServerPathSnapshot,
+) -> f64 {
+    let base_limit = fastest_rtt_ms + close_sibling_rtt_diff_ms(open_ms, fastest_rtt_ms);
+    if ss.loss_rate <= MAX_OPEN_LOSS_RATE && ss.min_rtt_ms <= fastest_rtt_ms + eff_open_diff_ms {
+        base_limit.max(ss.min_rtt_ms * 2.1 + 120.0)
+    } else {
+        base_limit
+    }
+}
+
+/// RTT-aware loss eviction grace window (2.5x RTT, clamped to 600..1100ms) so transient
+/// pre-RACK reordering bursts on jittery high-RTT cellular links clear without false
+/// `high_loss` evictions, while sustained >=8% loss still evicts within ~1s.
+fn sec_loss_grace_duration(sec_rtt_ms: f64) -> Duration {
+    let ms = (sec_rtt_ms * 2.5)
+        .round()
+        .clamp(SEC_LOSS_GRACE_MIN_MS as f64, SEC_LOSS_GRACE_MAX_MS as f64) as u64;
+    Duration::from_millis(ms)
 }
 
 #[derive(Debug, Clone)]
@@ -520,6 +549,7 @@ pub async fn relay_bidi_mp_client(
 #[derive(Debug, Clone, Copy)]
 pub struct ServerPathSnapshot {
     pub rtt_ms: f64,
+    pub min_rtt_ms: f64,
     pub rate_bps: f64,
     pub loss_rate: f64,
     /// Exact unsent bytes ahead of wire transmission: `mpsc_queued + quinn_unsent_stream_bytes`.
@@ -543,7 +573,7 @@ impl ServerPathSnapshot {
         let cwnd_slack = self
             .cwnd_bytes
             .saturating_sub(self.bytes_in_flight)
-            .min(512 * 1024) as usize;
+            .min(1024 * 1024) as usize;
         rate_cap
             .max(MIN_UNSENT_CAP_BYTES)
             .max(cwnd_slack)
@@ -757,16 +787,18 @@ impl ServerPathStats {
                 g.last_rtt_ms = 0.7 * g.last_rtt_ms + 0.3 * rtt_ms;
             }
 
-            // Accumulate sent/lost packets until at least 10 packets have been sent so
-            // low-rate/heartbeat ticks (e.g. 1-4 pkts per 3s) never discard real loss samples.
-            let inst_loss = if d_sent >= 10 {
+            // Accumulate sent/lost packets until at least MIN_LOSS_SAMPLE_PKTS (24) packets
+            // have been sent so a single lost/reordered handshake or heartbeat packet never
+            // spikes ewma_loss above MAX_OPEN_LOSS_RATE and locks out striping admission.
+            let inst_loss = if d_sent >= MIN_LOSS_SAMPLE_PKTS {
                 g.prev_sent_pkts = s.path.sent_packets;
                 g.prev_lost_pkts = s.path.lost_packets;
                 let l = (d_lost as f64 / d_sent as f64).clamp(0.0, 1.0);
-                // Fast attack on newly surging loss (0.50/0.50) so sudden high loss evicts
-                // within ~0.6s, while keeping smooth decay (0.70/0.30) to avoid flapping.
+                // Moderately faster attack (0.65/0.35) than decay (0.70/0.30): resists
+                // single-tick pre-RACK reordering bursts while still evicting sustained
+                // >=12% loss within ~1s.
                 if l > g.ewma_loss {
-                    g.ewma_loss = 0.50 * g.ewma_loss + 0.50 * l;
+                    g.ewma_loss = 0.65 * g.ewma_loss + 0.35 * l;
                 } else {
                     g.ewma_loss = 0.70 * g.ewma_loss + 0.30 * l;
                 }
@@ -822,8 +854,15 @@ impl ServerPathStats {
                 .max(cwnd_bps * 0.70)
                 .clamp(2_000_000.0, 1_000_000_000.0)
         };
+        let min_rtt_raw = s.path.min_rtt.as_secs_f64() * 1000.0;
+        let min_rtt_ms = if min_rtt_raw >= 1.0 && min_rtt_raw <= 2000.0 {
+            min_rtt_raw.min(g.last_rtt_ms)
+        } else {
+            g.last_rtt_ms
+        };
         ServerPathSnapshot {
             rtt_ms: g.last_rtt_ms,
+            min_rtt_ms,
             rate_bps,
             loss_rate: g.ewma_loss,
             unsent_bytes,
@@ -1279,8 +1318,8 @@ pub async fn relay_bidi_mp_server(
                             // Evict closed, multi-bulk-yielding, lossy, or severely bloated secondary lanes.
                             // One-sided RTT eviction: a faster secondary relieving a congested primary
                             // is NEVER evicted.
-                            let close_diff =
-                                close_sibling_rtt_diff_ms(max_sibling_rtt_diff_ms(), fastest_rtt);
+                            let open_diff = max_sibling_rtt_diff_ms();
+                            let eff_open_diff = open_diff.max(fastest_rtt * 0.40);
                             let cur_allow_stripe = group_id
                                 .map_or(true, |gid| registry.active_bulk_count(gid) < yield_at);
                             let mut i = 0;
@@ -1289,13 +1328,19 @@ pub async fn relay_bidi_mp_server(
                                 let conn_closed = secs[i].peer.conn.close_reason().is_some();
                                 let loss_bad =
                                     should_evict_secondary_for_loss(ps.loss_rate, ss.loss_rate);
-                                let rtt_bad = ss.rtt_ms > fastest_rtt + close_diff;
+                                let rtt_limit = sibling_rtt_evict_limit_ms(
+                                    fastest_rtt,
+                                    open_diff,
+                                    eff_open_diff,
+                                    &ss,
+                                );
+                                let rtt_bad = ss.rtt_ms > rtt_limit;
 
                                 let loss_drop = if loss_bad {
                                     let since = *secs[i]
                                         .loss_bad_since
                                         .get_or_insert_with(Instant::now);
-                                    since.elapsed() >= Duration::from_millis(SEC_LOSS_GRACE_MS)
+                                    since.elapsed() >= sec_loss_grace_duration(ss.rtt_ms)
                                 } else {
                                     secs[i].loss_bad_since = None;
                                     false
@@ -1544,6 +1589,7 @@ mod tests {
     fn mk_snap(rtt_ms: f64, rate_bps: f64, loss_rate: f64, unsent_bytes: usize) -> ServerPathSnapshot {
         ServerPathSnapshot {
             rtt_ms,
+            min_rtt_ms: rtt_ms,
             rate_bps,
             loss_rate,
             unsent_bytes,
@@ -1683,20 +1729,26 @@ mod tests {
 
     #[test]
     fn close_rtt_diff_scales_proportionally_under_large_gaps_and_cellular_queueing() {
-        // Default 400ms admission -> 600ms eviction hysteresis (tolerates 350ms + 250ms jitter)
+        // Default 400ms admission -> 700ms eviction hysteresis
         let default_close = close_sibling_rtt_diff_ms(DEFAULT_MAX_SIBLING_RTT_DIFF_MS, 100.0);
         assert!(
-            default_close >= 600.0,
+            default_close >= 700.0,
             "default close diff must tolerate 400ms gap + jitter (got {:.1}ms)",
             default_close
         );
-        // Under 900ms cellular queueing with custom 65ms open_diff -> >= 450ms tolerance
-        let queued_close = close_sibling_rtt_diff_ms(65.0, 900.0);
+        // Clean 420ms base-RTT sibling next to 40ms primary must tolerate BBR ProbeUP queueing (~750ms)
+        let mut clean_high_rtt = mk_snap(720.0, 150_000_000.0, 0.0, 0);
+        clean_high_rtt.min_rtt_ms = 420.0;
+        let limit = sibling_rtt_evict_limit_ms(40.0, 400.0, 400.0, &clean_high_rtt);
         assert!(
-            queued_close >= 450.0,
-            "queued close diff should tolerate proportional cellular jitter (got {:.1}ms)",
-            queued_close
+            limit > 900.0,
+            "clean admitted high-RTT lane must tolerate normal BBR ProbeUP bloat (limit={:.1}ms)",
+            limit
         );
+        // RTT-aware loss grace spans >=2.5 RTTs on 340ms cellular links (850ms) and >=600ms floor
+        assert_eq!(sec_loss_grace_duration(100.0), Duration::from_millis(600));
+        assert_eq!(sec_loss_grace_duration(340.0), Duration::from_millis(850));
+        assert_eq!(sec_loss_grace_duration(500.0), Duration::from_millis(1100));
     }
 
     #[test]
