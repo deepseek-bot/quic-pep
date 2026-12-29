@@ -693,9 +693,10 @@ struct ServerPathInner {
     prev_tx_bytes: u64,
     prev_sent_pkts: u64,
     prev_lost_pkts: u64,
-    prev_rx_dgrams: u64,
-    last_rx_progress: Instant,
+    prev_acked_bytes: u64,
+    last_ack_progress: Instant,
     prev_spurious_events: u64,
+    last_spurious_at: Option<Instant>,
     ewma_tx_bps: f64,
     ewma_loss: f64,
     last_rtt_ms: f64,
@@ -752,9 +753,10 @@ impl ServerPathStats {
                 prev_tx_bytes: s.udp_tx.bytes,
                 prev_sent_pkts: s.path.sent_packets,
                 prev_lost_pkts: s.path.lost_packets,
-                prev_rx_dgrams: s.udp_rx.datagrams,
-                last_rx_progress: now,
+                prev_acked_bytes: s.path.acked_bytes,
+                last_ack_progress: now,
                 prev_spurious_events: s.path.spurious_loss_events,
+                last_spurious_at: None,
                 ewma_tx_bps: 40_000_000.0,
                 ewma_loss: 0.0,
                 last_rtt_ms: rtt_ms,
@@ -816,14 +818,15 @@ impl ServerPathStats {
         let now = Instant::now();
         let dt = now.duration_since(g.last_sample).as_secs_f64();
 
-        // Live silent-blackhole tracking: advance `last_rx_progress` whenever any UDP
-        // datagram (ACK/control) arrives or whenever nothing is currently in flight.
-        if s.udp_rx.datagrams > g.prev_rx_dgrams || bytes_in_flight == 0 {
-            g.prev_rx_dgrams = s.udp_rx.datagrams;
-            g.last_rx_progress = now;
+        // Live silent-blackhole tracking: advance `last_ack_progress` ONLY when newly
+        // acknowledged downlink bytes advance (`s.path.acked_bytes`) or when nothing is
+        // in flight. Immune to uplink client heartbeats (CTRL_PING) on one-way blackholes.
+        if s.path.acked_bytes > g.prev_acked_bytes || bytes_in_flight == 0 {
+            g.prev_acked_bytes = s.path.acked_bytes;
+            g.last_ack_progress = now;
         }
         let stall_ms = if bytes_in_flight > 0 {
-            now.duration_since(g.last_rx_progress).as_secs_f64() * 1000.0
+            now.duration_since(g.last_ack_progress).as_secs_f64() * 1000.0
         } else {
             0.0
         };
@@ -839,6 +842,17 @@ impl ServerPathStats {
             g.prev_tx_bytes = s.udp_tx.bytes;
             g.last_sample = now;
 
+            if d_spurious > 0 {
+                g.prev_spurious_events = s.path.spurious_loss_events;
+                g.last_spurious_at = Some(now);
+                // Spurious reordering losses just arrived late: strongly dampen recent
+                // pre-RACK loss inflation so clean reordered lanes are not falsely evicted.
+                g.ewma_loss *= 0.35;
+                if g.ewma_loss < 0.0005 {
+                    g.ewma_loss = 0.0;
+                }
+            }
+
             let rtt_ms = (s.path.rtt.as_secs_f64() * 1000.0).clamp(1.0, 2000.0);
             if dt >= 2.0 {
                 // Stale idle path: adopt quinn's live smoothed RTT immediately so a
@@ -848,24 +862,27 @@ impl ServerPathStats {
                 g.last_rtt_ms = 0.7 * g.last_rtt_ms + 0.3 * rtt_ms;
             }
 
+            let recent_spurious = g.last_spurious_at.map_or(false, |t| {
+                now.duration_since(t) <= Duration::from_secs_f64((g.last_rtt_ms * 2.5 / 1000.0).clamp(0.5, 1.5))
+            });
+
             // Accumulate sent/lost packets until at least MIN_LOSS_SAMPLE_PKTS (40) packets
             // have been sent so single-packet handshake/jitter blips never spike ewma_loss.
-            // If RACK observed spurious reordering losses in this window, dampen instead of
-            // letting pre-RACK packet_threshold=3 false losses evict a clean reordered lane.
             let inst_loss = if d_sent >= MIN_LOSS_SAMPLE_PKTS {
                 g.prev_sent_pkts = s.path.sent_packets;
                 g.prev_lost_pkts = s.path.lost_packets;
-                g.prev_spurious_events = s.path.spurious_loss_events;
                 if d_spurious > 0 {
-                    g.ewma_loss *= 0.60;
-                    if g.ewma_loss < 0.0005 {
-                        g.ewma_loss = 0.0;
-                    }
                     g.ewma_loss
                 } else {
                     let l = (d_lost as f64 / d_sent as f64).clamp(0.0, 1.0);
                     if l > g.ewma_loss {
-                        g.ewma_loss = 0.65 * g.ewma_loss + 0.35 * l;
+                        // Under active RACK spurious-reordering calibration, use a gentle
+                        // attack (0.85/0.15); on clean non-reordered links use 0.65/0.35.
+                        if recent_spurious {
+                            g.ewma_loss = 0.85 * g.ewma_loss + 0.15 * l;
+                        } else {
+                            g.ewma_loss = 0.65 * g.ewma_loss + 0.35 * l;
+                        }
                     } else {
                         g.ewma_loss = 0.70 * g.ewma_loss + 0.30 * l;
                     }
@@ -885,10 +902,6 @@ impl ServerPathStats {
                     l
                 }
             } else {
-                if d_spurious > 0 {
-                    g.prev_spurious_events = s.path.spurious_loss_events;
-                    g.ewma_loss *= 0.60;
-                }
                 if dt >= 2.0 && d_lost == 0 {
                     g.ewma_loss = decay_idle_loss(g.ewma_loss, dt);
                     if g.high_loss_strikes > 0
@@ -1231,6 +1244,61 @@ pub async fn relay_bidi_mp_server(
             }
             match tcp_r.read_buf(&mut buf).await {
                 Ok(0) => {
+                    // Before closing primary on TCP EOF, briefly monitor active secondary
+                    // lanes so a silent blackhole on the tail of a transfer still gets
+                    // rescued onto primary instead of hanging EOF for 25s.
+                    if !secs.is_empty() && primary_conn.close_reason().is_none() {
+                        let eof_deadline = Instant::now() + Duration::from_secs(4);
+                        while !secs.is_empty()
+                            && Instant::now() < eof_deadline
+                            && primary_conn.close_reason().is_none()
+                        {
+                            let mut any_in_flight = false;
+                            let mut i = 0;
+                            while i < secs.len() {
+                                let ss = secs[i].peer.stats.snapshot(&secs[i].peer.conn);
+                                let closed = secs[i].peer.conn.close_reason().is_some();
+                                let stalled = ss.stall_ms >= sec_stall_blackhole_ms(ss.rtt_ms);
+                                if closed || stalled {
+                                    let mut old = secs.swap_remove(i);
+                                    if stalled {
+                                        old.peer.stats.record_high_loss_eviction();
+                                    }
+                                    let mut rescued = 0usize;
+                                    for (rf, rsz) in old.recent_sent.drain_frames(
+                                        Instant::now(),
+                                        Duration::from_secs(RESCUE_MAX_AGE_SECS),
+                                    ) {
+                                        p_stats.add_queued(rsz);
+                                        if p_tx.send(rf).await.is_err() {
+                                            p_stats.sub_queued(rsz);
+                                            break;
+                                        }
+                                        rescued += 1;
+                                    }
+                                    eprintln!(
+                                        "INFO mp-stripe eof-rescue secondary (uid={} reason={} rescued={})",
+                                        uid,
+                                        if closed { "sibling_closed" } else { "stall_blackhole" },
+                                        rescued
+                                    );
+                                    drop(old.tx);
+                                    tokio::spawn(async move {
+                                        let _ = old.task.await;
+                                    });
+                                } else {
+                                    if ss.bytes_in_flight > 0 || ss.unsent_bytes > 0 {
+                                        any_in_flight = true;
+                                    }
+                                    i += 1;
+                                }
+                            }
+                            if !any_in_flight {
+                                break;
+                            }
+                            tokio::time::sleep(Duration::from_millis(50)).await;
+                        }
+                    }
                     let _ = p_tx.send(StripeFrame::Eof { seq }).await;
                     break;
                 }

@@ -507,7 +507,16 @@
          }
  
          let mut ack_eliciting_acked = false;
-@@ -1694,9 +1761,37 @@
+@@ -1512,6 +1579,8 @@
+                     self.spaces[space].pending_acks.subtract_below(acked);
+                 }
+                 ack_eliciting_acked |= info.ack_eliciting;
++                self.stats.path.acked_bytes =
++                    self.stats.path.acked_bytes.saturating_add(u64::from(info.size));
+ 
+                 // Notify MTU discovery that a packet was acked, because it might be an MTU probe
+                 let mtu_updated = self.path.mtud.on_acked(space, packet, info.size);
+@@ -1694,9 +1763,37 @@
          let mut lost_mtu_probe = None;
          let in_flight_mtu_probe = self.path.mtud.in_flight_mtu_probe();
          let rtt = self.path.rtt.conservative();
@@ -523,7 +532,7 @@
 +            // reordering detection (`largest_acked_sent - info.time_sent >= rack_reo_wnd`).
 +            let obs_rtt = self.spaces[pn_space].rack_max_rtt();
 +            let rtt_floor = obs_rtt.saturating_add((obs_rtt / 8).max(Duration::from_millis(20)));
-+            let max_rack_delay = base_loss_delay.saturating_add(Duration::from_millis(100));
++            let max_rack_delay = base_loss_delay.saturating_add(Duration::from_millis(180));
 +            let eff_loss_delay = cmp::max(base_loss_delay, rtt_floor.min(max_rack_delay))
 +                .min(Duration::from_secs(2));
 +            let min_reo = (self.path.rtt.get() / 4)
@@ -546,7 +555,7 @@
          let packet_threshold = self.config.packet_threshold as u64;
          let mut size_of_lost_packets = 0u64;
  
-@@ -1709,10 +1804,18 @@
+@@ -1709,10 +1806,18 @@
          let mut prev_packet = None;
          let mut in_persistent_congestion = false;
  
@@ -569,7 +578,7 @@
              if prev_packet != Some(packet.wrapping_sub(1)) {
                  // An intervening packet was acknowledged
                  persistent_congestion_start = None;
-@@ -1722,13 +1825,34 @@
+@@ -1722,13 +1827,34 @@
              // However, we avoid this subtraction as it can panic and there's no
              // saturating equivalent of this substraction operation with a Duration.
              let packet_too_old = now.saturating_duration_since(info.time_sent) >= loss_delay;
@@ -605,7 +614,7 @@
                      size_of_lost_packets += info.size as u64;
                      if info.ack_eliciting && due_to_ack {
                          match persistent_congestion_start {
-@@ -1751,12 +1875,16 @@
+@@ -1751,12 +1877,16 @@
                  }
              } else {
                  let next_loss_time = info.time_sent + loss_delay;
@@ -628,7 +637,7 @@
              prev_packet = Some(packet);
 --- a/src/connection/stats.rs
 +++ b/src/connection/stats.rs
-@@ -157,6 +157,14 @@
+@@ -157,6 +157,16 @@
      pub black_holes_detected: u64,
      /// Largest UDP payload size the path currently supports
      pub current_mtu: u16,
@@ -640,6 +649,8 @@
 +    pub bbr_bw_bytes_per_sec: u64,
 +    /// Number of ACKs that revealed spurious packet losses caused by packet reordering (RACK)
 +    pub spurious_loss_events: u64,
++    /// Cumulative newly acknowledged packet bytes on this path (for downlink blackhole detection)
++    pub acked_bytes: u64,
  }
  
  /// Connection statistics
