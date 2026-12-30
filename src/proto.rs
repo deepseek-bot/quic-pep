@@ -329,9 +329,13 @@ pub async fn relay_bidi_tracked(
                             let chunk = buf.split().freeze();
                             let len = chunk.len();
                             if let Some(lim) = &uplink {
-                                tokio::select! {
-                                    _ = lim.acquire(len) => {}
-                                    _ = q_send.stopped() => break,
+                                if demoted {
+                                    tokio::select! {
+                                        _ = lim.acquire(len) => {}
+                                        _ = q_send.stopped() => break,
+                                    }
+                                } else {
+                                    lim.record_interactive(len);
                                 }
                             }
                             if q_send.write_chunk(chunk).await.is_err() {
