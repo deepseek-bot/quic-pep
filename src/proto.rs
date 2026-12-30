@@ -99,10 +99,11 @@ pub fn ct_eq(a: &[u8], b: &[u8]) -> bool {
     diff == 0
 }
 
-/// Server-side transport config: 1 MiB initial_window + 32 MiB send_window for fast
-/// high-RTT downlink ramp and full multi-stream aggregation.
+/// Server-side transport config: 1 MiB initial_window + 16 MiB send/receive windows
+/// sustain 400+ Mbps at 300ms RTT (>2x BDP per lane) while capping multi-stream
+/// userspace SendBuffer peak RAM on 1 GB VPS hosts (~40 MB instead of ~76 MB at 8 streams).
 pub fn build_transport_config() -> Arc<TransportConfig> {
-    build_transport_config_inner(1372, 1024 * 1024, 32 * 1024 * 1024, 32 * 1024 * 1024)
+    build_transport_config_inner(1372, 1024 * 1024, 16 * 1024 * 1024, 16 * 1024 * 1024)
 }
 
 /// Client-side transport config: 256 KiB initial_window + 2 MiB send_window per lane keeps

@@ -7,6 +7,7 @@ use std::fmt;
 use std::io::{self, IoSliceMut};
 use std::net::SocketAddr;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::task::{ready, Context, Poll, Waker};
 use std::time::{Duration, Instant};
@@ -136,11 +137,27 @@ impl ServerAsymTable {
         Some(entry.virtual_addr)
     }
 
+    fn has_rotations(&self) -> bool {
+        !self.virtual_to_real.is_empty()
+    }
+
+    fn has_native_v6_rotations(&self) -> bool {
+        self.virtual_to_real.keys().any(is_native_v6)
+    }
+
     fn map_tx_dest(&self, dst: SocketAddr) -> Option<SocketAddr> {
         if self.virtual_to_real.is_empty() {
             return None;
         }
         self.virtual_to_real.get(&dst).copied()
+    }
+}
+
+#[inline]
+fn is_native_v6(addr: &SocketAddr) -> bool {
+    match addr {
+        SocketAddr::V6(v6) => v6.ip().to_ipv4_mapped().is_none(),
+        SocketAddr::V4(_) => false,
     }
 }
 
@@ -154,6 +171,8 @@ pub struct AsymServerSocket {
     inner: Arc<dyn AsyncUdpSocket>,
     psk: [u8; PSK_LEN],
     table: StdMutex<ServerAsymTable>,
+    has_rotated: AtomicBool,
+    has_v6_rotated: AtomicBool,
 }
 
 impl fmt::Debug for AsymServerSocket {
@@ -170,7 +189,17 @@ impl AsymServerSocket {
             inner,
             psk,
             table: StdMutex::new(ServerAsymTable::default()),
+            has_rotated: AtomicBool::new(false),
+            has_v6_rotated: AtomicBool::new(false),
         }
+    }
+
+    #[inline]
+    fn sync_rotation_flags(&self, table: &ServerAsymTable) {
+        self.has_rotated
+            .store(table.has_rotations(), Ordering::Release);
+        self.has_v6_rotated
+            .store(table.has_native_v6_rotations(), Ordering::Release);
     }
 
     fn send_ctrl(&self, dst: SocketAddr, pkt: &[u8]) {
@@ -191,19 +220,25 @@ impl AsyncUdpSocket for AsymServerSocket {
     }
 
     fn try_send(&self, transmit: &Transmit) -> io::Result<()> {
-        let mapped = self.table.lock().unwrap().map_tx_dest(transmit.destination);
-        if let Some(real_dst) = mapped {
-            let rewritten = Transmit {
-                destination: real_dst,
-                ecn: transmit.ecn,
-                contents: transmit.contents,
-                segment_size: transmit.segment_size,
-                src_ip: None,
-            };
-            self.inner.try_send(&rewritten)
-        } else {
-            self.inner.try_send(transmit)
+        // Lock-free fast path: skip Mutex entirely when no session has rotated its NAT
+        // port, or when transmitting to a native IPv6 peer while only IPv4 NAT ports rotated.
+        if self.has_rotated.load(Ordering::Acquire)
+            && (!is_native_v6(&transmit.destination)
+                || self.has_v6_rotated.load(Ordering::Acquire))
+        {
+            let mapped = self.table.lock().unwrap().map_tx_dest(transmit.destination);
+            if let Some(real_dst) = mapped {
+                let rewritten = Transmit {
+                    destination: real_dst,
+                    ecn: transmit.ecn,
+                    contents: transmit.contents,
+                    segment_size: transmit.segment_size,
+                    src_ip: None,
+                };
+                return self.inner.try_send(&rewritten);
+            }
         }
+        self.inner.try_send(transmit)
     }
 
     fn poll_recv(
@@ -226,7 +261,12 @@ impl AsyncUdpSocket for AsymServerSocket {
                     if let Some((kind, seq, sid)) = parse_header(&self.psk, &bufs[i][..len]) {
                         match kind {
                             KIND_PUNCH => {
-                                let rotated = self.table.lock().unwrap().register_punch(sid, src, now);
+                                let rotated = {
+                                    let mut tbl = self.table.lock().unwrap();
+                                    let r = tbl.register_punch(sid, src, now);
+                                    self.sync_rotation_flags(&tbl);
+                                    r
+                                };
                                 let ack = encode_header(&self.psk, KIND_PUNCH_ACK, seq, sid);
                                 self.send_ctrl(src, &ack);
                                 if rotated {
@@ -643,7 +683,20 @@ mod tests {
 
         // NAT port rotates to a2: virtual_addr stays a1, tx destination rewrites a1 -> a2
         assert!(t.register_punch(sid, a2, now));
+        assert!(t.has_rotations());
+        assert!(!t.has_native_v6_rotations());
         assert_eq!(t.lookup_virtual(&sid, now), Some(a1));
         assert_eq!(t.map_tx_dest(a1), Some(a2));
+
+        // Rotating back to original port clears the rotation fast-path flag
+        assert!(t.register_punch(sid, a1, now));
+        assert!(!t.has_rotations());
+        assert_eq!(t.map_tx_dest(a1), None);
+
+        // Native IPv6 vs IPv4-mapped detection
+        let native_v6: SocketAddr = "[2409:8d28::1]:443".parse().unwrap();
+        assert!(is_native_v6(&native_v6));
+        assert!(!is_native_v6(&a1));
+        assert!(!is_native_v6(&"1.2.3.4:443".parse().unwrap()));
     }
 }

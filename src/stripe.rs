@@ -3,11 +3,12 @@ use bytes::{Bytes, BytesMut};
 use quinn::{Connection, RecvStream, SendStream, VarInt};
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::future::poll_fn;
+use std::io::IoSlice;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, OnceLock, Weak};
 use std::task::Poll;
 use std::time::{Duration, Instant};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::mpsc;
 
 use crate::proto::COPY_BUF_SIZE;
@@ -22,6 +23,14 @@ const FRAME_HDR_LEN: usize = 12;
 const MAX_FRAME_LEN: usize = 256 * 1024;
 const REORDER_PAUSE_BYTES: usize = 8 * 1024 * 1024;
 const MAX_REORDER_BYTES: usize = 32 * 1024 * 1024;
+/// Process-wide client reorder memory budget across all concurrent striped streams:
+/// single-flow transfers still get the full 8/32 MiB per-stream budget, while heavy
+/// multi-flow concurrency on 512 MiB routers backpressures fast lanes once aggregate
+/// out-of-order memory crosses 16 MiB (hard cap 48 MiB).
+const GLOBAL_REORDER_PAUSE_BYTES: usize = 16 * 1024 * 1024;
+const GLOBAL_REORDER_MAX_BYTES: usize = 48 * 1024 * 1024;
+const RX_SLAB_CAP: usize = 256 * 1024;
+const HDR_SLAB_CAP: usize = 4096;
 /// If client reorder buffer stays paused with zero `next_seq` progress for this long
 /// (e.g. secondary lane silently blackholed while primary carries rescued frames),
 /// temporarily unpause primary so rescued `next_seq` frames break the HoL stall.
@@ -146,28 +155,45 @@ pub enum StripeFrame {
     Eof { seq: u64 },
 }
 
-pub async fn write_stripe_frame(send: &mut SendStream, frame: &StripeFrame) -> Result<()> {
+pub async fn write_stripe_frame(
+    send: &mut SendStream,
+    frame: &StripeFrame,
+    hdr_slab: &mut BytesMut,
+) -> Result<()> {
+    if hdr_slab.capacity() < FRAME_HDR_LEN {
+        hdr_slab.reserve(HDR_SLAB_CAP);
+    }
     match frame {
         StripeFrame::Chunk { seq, data } => {
-            let mut hdr = [0u8; FRAME_HDR_LEN];
-            hdr[0..8].copy_from_slice(&seq.to_be_bytes());
-            hdr[8..12].copy_from_slice(&(data.len() as u32).to_be_bytes());
-            send.write_all(&hdr).await?;
+            hdr_slab.extend_from_slice(&seq.to_be_bytes());
+            hdr_slab.extend_from_slice(&(data.len() as u32).to_be_bytes());
+            let hdr = hdr_slab.split().freeze();
             if !data.is_empty() {
-                send.write_chunk(data.clone()).await?;
+                let mut bufs = [hdr, data.clone()];
+                send.write_all_chunks(&mut bufs).await?;
+            } else {
+                send.write_chunk(hdr).await?;
             }
         }
         StripeFrame::Eof { seq } => {
-            let mut hdr = [0u8; FRAME_HDR_LEN];
-            hdr[0..8].copy_from_slice(&seq.to_be_bytes());
-            hdr[8..12].copy_from_slice(&0u32.to_be_bytes());
-            send.write_all(&hdr).await?;
+            hdr_slab.extend_from_slice(&seq.to_be_bytes());
+            hdr_slab.extend_from_slice(&0u32.to_be_bytes());
+            let hdr = hdr_slab.split().freeze();
+            send.write_chunk(hdr).await?;
         }
     }
     Ok(())
 }
 
-pub async fn read_stripe_frame(recv: &mut RecvStream) -> Result<Option<StripeFrame>> {
+/// Zero-zeroing stripe frame reader:
+/// - Fast path: if Quinn's stream buffer already holds a single chunk covering `len` bytes,
+///   return that `Bytes` directly with zero allocation and zero memcpy.
+/// - Multi-chunk path: assemble into a reusable `BytesMut` slab (no `vec![0u8; len]` zero-fill
+///   and in-place buffer reuse when prior chunks have flushed to TCP).
+pub async fn read_stripe_frame(
+    recv: &mut RecvStream,
+    slab: &mut BytesMut,
+) -> Result<Option<StripeFrame>> {
     let mut hdr = [0u8; FRAME_HDR_LEN];
     match recv.read_exact(&mut hdr).await {
         Ok(()) => {}
@@ -182,14 +208,99 @@ pub async fn read_stripe_frame(recv: &mut RecvStream) -> Result<Option<StripeFra
     if len > MAX_FRAME_LEN {
         bail!("stripe frame too large: {} bytes", len);
     }
-    let mut buf = vec![0u8; len];
-    recv.read_exact(&mut buf)
+    let Some(first) = recv
+        .read_chunk(len, true)
         .await
-        .map_err(|e| anyhow!("read stripe frame payload ({}B): {}", len, e))?;
+        .map_err(|e| anyhow!("read stripe frame payload ({}B): {}", len, e))?
+    else {
+        bail!("unexpected EOF reading stripe frame payload ({}B)", len);
+    };
+    if first.bytes.len() == len {
+        return Ok(Some(StripeFrame::Chunk {
+            seq,
+            data: first.bytes,
+        }));
+    }
+    if slab.capacity() < len {
+        slab.reserve(len.max(RX_SLAB_CAP));
+    }
+    slab.extend_from_slice(&first.bytes);
+    let mut remaining = len - first.bytes.len();
+    while remaining > 0 {
+        let Some(chunk) = recv
+            .read_chunk(remaining, true)
+            .await
+            .map_err(|e| anyhow!("read stripe frame payload ({}B): {}", len, e))?
+        else {
+            bail!(
+                "unexpected EOF reading stripe frame payload ({}B remaining)",
+                remaining
+            );
+        };
+        slab.extend_from_slice(&chunk.bytes);
+        remaining -= chunk.bytes.len();
+    }
     Ok(Some(StripeFrame::Chunk {
         seq,
-        data: Bytes::from(buf),
+        data: slab.split().freeze(),
     }))
+}
+
+/// Write a slice of `Bytes` chunks to an async writer using vectored I/O (`writev`),
+/// collapsing bursts of contiguous reordered chunks into minimal syscalls.
+async fn write_bytes_vectored<W: AsyncWrite + Unpin>(
+    w: &mut W,
+    chunks: &[Bytes],
+) -> std::io::Result<usize> {
+    const MAX_IOV: usize = 16;
+    let mut idx = 0usize;
+    let mut offset = 0usize;
+    let mut total_written = 0usize;
+    while idx < chunks.len() {
+        if chunks[idx].len() <= offset {
+            idx += 1;
+            offset = 0;
+            continue;
+        }
+        let mut slices: [IoSlice<'_>; MAX_IOV] = [IoSlice::new(&[]); MAX_IOV];
+        let mut sc = 0usize;
+        let mut i = idx;
+        while i < chunks.len() && sc < MAX_IOV {
+            let s = if i == idx {
+                &chunks[i][offset..]
+            } else {
+                &chunks[i][..]
+            };
+            if !s.is_empty() {
+                slices[sc] = IoSlice::new(s);
+                sc += 1;
+            }
+            i += 1;
+        }
+        if sc == 0 {
+            break;
+        }
+        let mut written = w.write_vectored(&slices[..sc]).await?;
+        if written == 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::WriteZero,
+                "write_vectored returned 0",
+            ));
+        }
+        total_written += written;
+        while idx < chunks.len() && written > 0 {
+            let rem = chunks[idx].len().saturating_sub(offset);
+            if written >= rem {
+                written -= rem;
+                idx += 1;
+                offset = 0;
+            } else {
+                offset += written;
+                written = 0;
+            }
+        }
+    }
+    Ok(total_written)
 }
 
 /// Pure in-order reassembly state machine (unit-tested independently of I/O).
@@ -267,6 +378,7 @@ type SecondaryStreamTx = mpsc::Sender<mpsc::Receiver<StripeFrame>>;
 pub struct StripeHub {
     next_uid: AtomicU64,
     streams: StdMutex<HashMap<u64, SecondaryStreamTx>>,
+    global_reorder_bytes: AtomicUsize,
 }
 
 impl StripeHub {
@@ -275,6 +387,23 @@ impl StripeHub {
         Self {
             next_uid: AtomicU64::new(seed.max(1)),
             streams: StdMutex::new(HashMap::new()),
+            global_reorder_bytes: AtomicUsize::new(0),
+        }
+    }
+
+    pub fn global_reorder_bytes(&self) -> usize {
+        self.global_reorder_bytes.load(Ordering::Relaxed)
+    }
+
+    fn add_reorder_bytes(&self, n: usize) {
+        if n > 0 {
+            self.global_reorder_bytes.fetch_add(n, Ordering::Relaxed);
+        }
+    }
+
+    fn sub_reorder_bytes(&self, n: usize) {
+        if n > 0 {
+            self.global_reorder_bytes.fetch_sub(n, Ordering::Relaxed);
         }
     }
 
@@ -291,6 +420,43 @@ impl StripeHub {
 
     pub fn lookup(&self, uid: u64) -> Option<SecondaryStreamTx> {
         self.streams.lock().unwrap().get(&uid).cloned()
+    }
+}
+
+/// RAII tracker keeping `StripeHub::global_reorder_bytes` exact across early returns/errors.
+struct ReorderBudgetGuard {
+    hub: Arc<StripeHub>,
+    held: usize,
+}
+
+impl ReorderBudgetGuard {
+    fn new(hub: Arc<StripeHub>) -> Self {
+        Self { hub, held: 0 }
+    }
+
+    #[inline]
+    fn sync(&mut self, current: usize) {
+        if current > self.held {
+            self.hub.add_reorder_bytes(current - self.held);
+            self.held = current;
+        } else if current < self.held {
+            self.hub.sub_reorder_bytes(self.held - current);
+            self.held = current;
+        }
+    }
+
+    #[inline]
+    fn global_bytes(&self) -> usize {
+        self.hub.global_reorder_bytes()
+    }
+}
+
+impl Drop for ReorderBudgetGuard {
+    fn drop(&mut self) {
+        if self.held > 0 {
+            self.hub.sub_reorder_bytes(self.held);
+            self.held = 0;
+        }
     }
 }
 
@@ -315,7 +481,8 @@ pub async fn run_client_uni_acceptor(conn: Connection, hub: Arc<StripeHub>) {
                         let _ = recv.stop(VarInt::from_u32(0));
                         return;
                     }
-                    while let Ok(Some(frame)) = read_stripe_frame(&mut recv).await {
+                    let mut rx_slab = BytesMut::with_capacity(RX_SLAB_CAP);
+                    while let Ok(Some(frame)) = read_stripe_frame(&mut recv, &mut rx_slab).await {
                         if frame_tx.send(frame).await.is_err() {
                             let _ = recv.stop(VarInt::from_u32(0));
                             break;
@@ -390,8 +557,9 @@ pub async fn relay_bidi_mp_client(
 
     let (p_tx, mut p_rx) = mpsc::channel::<StripeFrame>(32);
     let primary_reader = async move {
+        let mut rx_slab = BytesMut::with_capacity(RX_SLAB_CAP);
         loop {
-            match read_stripe_frame(&mut q_recv).await {
+            match read_stripe_frame(&mut q_recv, &mut rx_slab).await {
                 Ok(Some(f)) => {
                     if p_tx.send(f).await.is_err() {
                         let _ = q_recv.stop(VarInt::from_u32(0));
@@ -412,8 +580,10 @@ pub async fn relay_bidi_mp_client(
         last_seq: u64,
     }
 
+    let hub_q2t = hub.clone();
     let q2t = async move {
         let mut reorder = ReorderBuffer::new();
+        let mut budget = ReorderBudgetGuard::new(hub_q2t);
         let mut p_done = false;
         let mut new_sec_closed = false;
         let mut last_p_seq: u64 = 0;
@@ -439,9 +609,11 @@ pub async fn relay_bidi_mp_client(
             // frames onto primary), unpause primary; once rescued frames arrive (`seq < last_p_seq`
             // or primary advances `next_seq`), stay in continuous `p_rescuing` drain mode so
             // all rescued frames flush at full line rate instead of pausing after every frame.
-            let over_hi = reorder.pending_bytes() >= REORDER_PAUSE_BYTES;
+            let over_hi = reorder.pending_bytes() >= REORDER_PAUSE_BYTES
+                || budget.global_bytes() >= GLOBAL_REORDER_PAUSE_BYTES;
             let hard_cap = MAX_REORDER_BYTES.saturating_sub(2 * 1024 * 1024);
-            if !over_hi || reorder.pending_bytes() >= hard_cap {
+            let global_hard_hit = budget.global_bytes() >= GLOBAL_REORDER_MAX_BYTES;
+            if !over_hi || reorder.pending_bytes() >= hard_cap || global_hard_hit {
                 p_rescuing = false;
             }
             let guard_seq = reorder.next_seq().saturating_add(8);
@@ -455,7 +627,8 @@ pub async fn relay_bidi_mp_client(
             let stall_unpause_p = over_hi
                 && (p_rescuing
                     || last_advance.elapsed() >= Duration::from_millis(CLIENT_STALL_UNPAUSE_MS))
-                && reorder.pending_bytes() < hard_cap;
+                && reorder.pending_bytes() < hard_cap
+                && !global_hard_hit;
             let pause_p =
                 over_hi && !stall_unpause_p && last_p_seq > guard_seq && last_p_seq > min_live_seq;
 
@@ -580,6 +753,7 @@ pub async fn relay_bidi_mp_client(
                     break;
                 }
             };
+            budget.sync(reorder.pending_bytes());
             if !ready.is_empty() {
                 last_advance = Instant::now();
             }
@@ -588,24 +762,21 @@ pub async fn relay_bidi_mp_client(
                     p_rescuing = true;
                 } else if !is_rescue
                     && ready.is_empty()
-                    && reorder.pending_bytes() >= REORDER_PAUSE_BYTES
+                    && (reorder.pending_bytes() >= REORDER_PAUSE_BYTES
+                        || budget.global_bytes() >= GLOBAL_REORDER_PAUSE_BYTES)
                 {
                     p_rescuing = false;
                 }
             }
-            let mut failed = false;
-            for chunk in ready {
-                let len = chunk.len();
-                if tcp_w.write_all(&chunk).await.is_err() {
-                    failed = true;
-                    break;
+            if !ready.is_empty() {
+                match write_bytes_vectored(&mut tcp_w, &ready).await {
+                    Ok(written) => {
+                        if let Some(c) = &rx_bytes {
+                            c.fetch_add(written, Ordering::Relaxed);
+                        }
+                    }
+                    Err(_) => break,
                 }
-                if let Some(c) = &rx_bytes {
-                    c.fetch_add(len, Ordering::Relaxed);
-                }
-            }
-            if failed {
-                break;
             }
             if eof {
                 let _ = tcp_w.shutdown().await;
@@ -1225,12 +1396,13 @@ pub async fn relay_bidi_mp_server(
                     break;
                 }
                 Ok(Some(n)) => {
+                    let res = write_bytes_vectored(&mut tcp_w, &chunks[..n]).await;
                     for c in &mut chunks[..n] {
-                        if !c.is_empty() && tcp_w.write_all(c).await.is_err() {
-                            let _ = q_recv.stop(VarInt::from_u32(0));
-                            return;
-                        }
                         *c = Bytes::new();
+                    }
+                    if res.is_err() {
+                        let _ = q_recv.stop(VarInt::from_u32(0));
+                        return;
                     }
                 }
                 Err(_) => {
@@ -1248,12 +1420,13 @@ pub async fn relay_bidi_mp_server(
         let p_stats_w = p_stats.clone();
         let primary_writer = tokio::spawn(async move {
             let mut q_send = q_send;
+            let mut hdr_slab = BytesMut::with_capacity(HDR_SLAB_CAP);
             while let Some(frame) = p_rx.recv().await {
                 let sz = match &frame {
                     StripeFrame::Chunk { data, .. } => data.len(),
                     StripeFrame::Eof { .. } => 0,
                 };
-                let res = write_stripe_frame(&mut q_send, &frame).await;
+                let res = write_stripe_frame(&mut q_send, &frame, &mut hdr_slab).await;
                 if sz > 0 {
                     p_stats_w.sub_queued(sz);
                 }
@@ -1422,6 +1595,8 @@ pub async fn relay_bidi_mp_server(
                                                     mpsc::channel::<StripeFrame>(PATH_CHANNEL_CAP);
                                                 let s_stats_w = sib.stats.clone();
                                                 let task = tokio::spawn(async move {
+                                                    let mut hdr_slab =
+                                                        BytesMut::with_capacity(HDR_SLAB_CAP);
                                                     while let Some(frame) = s_rx.recv().await {
                                                         let sz = match &frame {
                                                             StripeFrame::Chunk { data, .. } => {
@@ -1429,9 +1604,12 @@ pub async fn relay_bidi_mp_server(
                                                             }
                                                             StripeFrame::Eof { .. } => 0,
                                                         };
-                                                        let res =
-                                                            write_stripe_frame(&mut uni, &frame)
-                                                                .await;
+                                                        let res = write_stripe_frame(
+                                                            &mut uni,
+                                                            &frame,
+                                                            &mut hdr_slab,
+                                                        )
+                                                        .await;
                                                         if sz > 0 {
                                                             s_stats_w.sub_queued(sz);
                                                         }
@@ -2078,5 +2256,101 @@ mod tests {
         assert!(!should_evict_secondary_for_loss(0.20, 0.09));
         // Severe secondary loss (>15%) -> evict regardless to prevent reorder stalls
         assert!(should_evict_secondary_for_loss(0.20, 0.18));
+    }
+
+    #[test]
+    fn reorder_budget_guard_tracks_and_releases_on_drop() {
+        let hub = Arc::new(StripeHub::new());
+        assert_eq!(hub.global_reorder_bytes(), 0);
+        {
+            let mut g1 = ReorderBudgetGuard::new(hub.clone());
+            let mut g2 = ReorderBudgetGuard::new(hub.clone());
+            g1.sync(4 * 1024 * 1024);
+            g2.sync(6 * 1024 * 1024);
+            assert_eq!(hub.global_reorder_bytes(), 10 * 1024 * 1024);
+            g1.sync(1 * 1024 * 1024);
+            assert_eq!(hub.global_reorder_bytes(), 7 * 1024 * 1024);
+            drop(g1);
+            assert_eq!(hub.global_reorder_bytes(), 6 * 1024 * 1024);
+        }
+        assert_eq!(hub.global_reorder_bytes(), 0);
+    }
+
+    #[tokio::test]
+    async fn write_bytes_vectored_handles_partial_and_many_chunks() {
+        struct ShortWriter {
+            max_per_call: usize,
+            out: Vec<u8>,
+            calls: usize,
+        }
+        impl AsyncWrite for ShortWriter {
+            fn poll_write(
+                mut self: std::pin::Pin<&mut Self>,
+                _cx: &mut std::task::Context<'_>,
+                buf: &[u8],
+            ) -> Poll<std::io::Result<usize>> {
+                self.calls += 1;
+                let n = buf.len().min(self.max_per_call);
+                self.out.extend_from_slice(&buf[..n]);
+                Poll::Ready(Ok(n))
+            }
+            fn poll_write_vectored(
+                mut self: std::pin::Pin<&mut Self>,
+                _cx: &mut std::task::Context<'_>,
+                bufs: &[IoSlice<'_>],
+            ) -> Poll<std::io::Result<usize>> {
+                self.calls += 1;
+                let mut rem = self.max_per_call;
+                let mut wrote = 0usize;
+                for b in bufs {
+                    if rem == 0 {
+                        break;
+                    }
+                    let take = b.len().min(rem);
+                    self.out.extend_from_slice(&b[..take]);
+                    wrote += take;
+                    rem -= take;
+                }
+                Poll::Ready(Ok(wrote))
+            }
+            fn is_write_vectored(&self) -> bool {
+                true
+            }
+            fn poll_flush(
+                self: std::pin::Pin<&mut Self>,
+                _cx: &mut std::task::Context<'_>,
+            ) -> Poll<std::io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+            fn poll_shutdown(
+                self: std::pin::Pin<&mut Self>,
+                _cx: &mut std::task::Context<'_>,
+            ) -> Poll<std::io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+        }
+
+        // 25 chunks (> MAX_IOV=16) with empty chunk mixed in and 7-byte partial writes
+        let mut chunks = Vec::new();
+        let mut expected = Vec::new();
+        for i in 0u8..25 {
+            if i == 10 {
+                chunks.push(Bytes::new());
+            } else {
+                let data = vec![i; 5];
+                expected.extend_from_slice(&data);
+                chunks.push(Bytes::from(data));
+            }
+        }
+        let mut w = ShortWriter {
+            max_per_call: 7,
+            out: Vec::new(),
+            calls: 0,
+        };
+        let n = write_bytes_vectored(&mut w, &chunks).await.unwrap();
+        assert_eq!(n, expected.len());
+        assert_eq!(w.out, expected);
+        // 120 bytes / 7 bytes per call = 18 calls (proving vectored batching worked)
+        assert_eq!(w.calls, 18);
     }
 }
