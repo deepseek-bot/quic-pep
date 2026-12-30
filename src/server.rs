@@ -3,7 +3,7 @@ use crate::obfs::wrap_udp_socket;
 use crate::proto::{
     build_transport_config, crypto_provider, ct_eq, encode_pong_stats, load_psk, parse_v6_prefix,
     read_relay_header_ext, relay_bidi, v6_in_prefix, RelayTarget, ALPN_H3, CTRL_AUTH_OK,
-    CTRL_MAGIC, CTRL_PING, CTRL_PONG, PING_FLAG_WANT_STATS, PSK_LEN,
+    CTRL_MAGIC, CTRL_PING, CTRL_PONG, PING_FLAG_WANT_STATS, PRIO_CTRL, PRIO_INTERACTIVE, PSK_LEN,
 };
 use crate::sock::{bind_udp_socket, connect_tcp_v4, connect_tcp_v6_transparent};
 use crate::stripe::{
@@ -201,6 +201,7 @@ async fn handle_connection(
                 return Ok(());
             }
         };
+    let _ = ctrl_send.set_priority(PRIO_CTRL);
 
     let mut auth_buf = [0u8; 4 + PSK_LEN];
     match tokio::time::timeout(Duration::from_secs(3), ctrl_recv.read_exact(&mut auth_buf)).await {
@@ -313,6 +314,7 @@ async fn handle_relay_stream(
         tokio::time::timeout(Duration::from_secs(5), read_relay_header_ext(&mut recv))
             .await
             .context("relay header timeout")??;
+    let _ = send.set_priority(PRIO_INTERACTIVE);
 
     let dial_timeout = Duration::from_secs(10);
     let tcp_res = match target {

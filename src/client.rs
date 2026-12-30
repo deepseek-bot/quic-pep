@@ -5,7 +5,7 @@ use crate::proto::{
     decode_pong_stats_payload, load_psk, parse_port_range, relay_bidi_tracked,
     write_mp_relay_header, write_relay_header, PeerDownlinkStats, RelayTarget, ALPN_H3,
     CTRL_AUTH_OK, CTRL_MAGIC, CTRL_PING, CTRL_PONG, CTRL_PONG_STATS, PING_FLAG_WANT_STATS,
-    PSK_LEN,
+    PRIO_CTRL, PRIO_INTERACTIVE, PSK_LEN,
 };
 use crate::sock::{bind_tproxy_v4, bind_tproxy_v6, bind_udp_socket, tune_tcp};
 use crate::stripe::{
@@ -560,13 +560,26 @@ fn path_score(me: &PathSnapshot, peer: &PathSnapshot, now: Instant) -> (f64, boo
     let my_cap = effective_capacity(me);
     let my_usage = committed_usage(me, my_cap);
     let headroom = (my_cap - my_usage).max(0.0);
-    let fair_share = my_cap / (me.active_streams() as f64 + 1.0);
+    // Secondary `--stripe` uni-streams saturate a peer lane without registering a local
+    // `OpenStreamGuard` on it. Treat any lane already carrying substantial traffic
+    // (>= 5 Mbps or >= 25% of effective capacity) as having at least 1 active stream so it
+    // does not claim an inflated `cap / 1` fair share or phantom UCB exploration bonus and
+    // hijack interactive short flows onto a higher-RTT path.
+    let measured_bw = me.rx_mbps.max(me.tx_mbps);
+    let eff_streams = if me.active_streams() == 0
+        && (measured_bw >= 5.0 || my_usage >= my_cap * 0.25)
+    {
+        1
+    } else {
+        me.active_streams()
+    };
+    let fair_share = my_cap / (eff_streams as f64 + 1.0);
     let base_bw = 0.65 * headroom + 0.35 * fair_share;
 
     let mut explore_bonus = 0.0;
-    // Allow UCB exploration whenever the path is not degraded by misses/loss/blackholes
-    // (health >= 0.60 tolerates normal cellular idle RTT jitter while excluding broken lanes).
-    if me.active_streams() == 0 && me.health >= 0.60 {
+    // Allow UCB exploration whenever the path is genuinely idle and not degraded by
+    // misses/loss/blackholes (health >= 0.60 tolerates normal cellular idle RTT jitter).
+    if eff_streams == 0 && me.health >= 0.60 {
         let peer_cap = effective_capacity(peer);
         let peer_usage = committed_usage(peer, peer_cap);
         let peer_util = (peer_usage / peer_cap).clamp(0.0, 1.0);
@@ -1108,6 +1121,7 @@ async fn dial_and_auth(
         tokio::time::timeout(Duration::from_secs(3), conn.open_bi())
             .await
             .context("open control stream timeout")??;
+    let _ = ctrl_send.set_priority(PRIO_CTRL);
 
     let mut auth = [0u8; 4 + PSK_LEN];
     auth[..4].copy_from_slice(&CTRL_MAGIC);
@@ -2650,6 +2664,7 @@ async fn handle_tproxy_tcp(
 
     let chosen_id = chosen.stable_id;
     let (active_path, mut q_send, q_recv) = open_stream_with_fallback(chosen, backup).await?;
+    let _ = q_send.set_priority(PRIO_INTERACTIVE);
     if active_path.stable_id != chosen_id {
         let tok = active_path.metrics.lock().unwrap().record_open(Instant::now());
         _recent_guard = RecentOpenGuard::new(active_path.metrics.clone(), tok);
@@ -2800,6 +2815,19 @@ mod tests {
         let now = Instant::now();
         let v4 = mk_snap(235.0, 20.0, 160.0, 1.0, 1.0, 1, 1, 0, Some(now));
         let v6 = mk_snap(325.0, 0.0, 70.0, 1.0, 1.0, 0, 0, 0, Some(now));
+        let dec = decide_dual_path(&v4, &v6, now);
+        assert_eq!(dec.chosen, PathKind::V4);
+        assert!(!dec.used_explore);
+    }
+
+    #[test]
+    fn striped_busy_slow_lane_does_not_steal_interactive_streams_from_fast_lane() {
+        let now = Instant::now();
+        // Both lanes saturated by a single `--stripe` download: v4 owns the primary stream
+        // (open=1, busy=1), while v6 carries 91 Mbps via secondary uni-stream (open=0, busy=0).
+        // New interactive 4KB streams must stay on low-RTT v4 instead of being hijacked onto v6.
+        let v4 = mk_snap(150.0, 95.0, 100.0, 1.0, 1.0, 1, 1, 0, Some(now));
+        let v6 = mk_snap(250.0, 91.0, 100.0, 1.0, 1.0, 0, 0, 0, Some(now));
         let dec = decide_dual_path(&v4, &v6, now);
         assert_eq!(dec.chosen, PathKind::V4);
         assert!(!dec.used_explore);

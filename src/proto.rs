@@ -56,6 +56,17 @@ pub const PSK_LEN: usize = 32;
 pub const COPY_BUF_SIZE: usize = 64 * 1024;
 const READ_CHUNKS_MAX: usize = 16;
 
+/// Tunnel-internal L4.5 QoS priorities (Quinn `SendStream::set_priority`):
+/// - Control heartbeat/stats stream stays strictly above all data traffic.
+/// - Newly opened TCP streams run interactive-high for their first 256 KiB (covering
+///   TLS handshakes, HTTP/API calls, DNS-over-TCP, SSH, gaming, and video first frames)
+///   so they preempt queued bulk download chunks inside Quinn's SendBuffer.
+/// - Streams crossing 256 KiB demote to bulk priority (0) automatically.
+pub const PRIO_CTRL: i32 = 100;
+pub const PRIO_INTERACTIVE: i32 = 10;
+pub const PRIO_BULK: i32 = 0;
+pub const INTERACTIVE_BYTES_THRESHOLD: usize = 256 * 1024;
+
 /// Prefer TLS 1.3 AES-128-GCM-SHA256 first to leverage ARMv8 hardware AES+PMULL
 /// on MT7981B (10 rounds vs 14 for AES-256-GCM, avoiding software ChaCha20).
 pub fn crypto_provider() -> Arc<rustls::crypto::CryptoProvider> {
@@ -299,6 +310,9 @@ pub async fn relay_bidi_tracked(
     let rx_bytes = stream_bytes;
 
     let t2q = async move {
+        let _ = q_send.set_priority(PRIO_INTERACTIVE);
+        let mut sent_bytes: usize = 0;
+        let mut demoted = false;
         let mut buf = BytesMut::with_capacity(COPY_BUF_SIZE);
         loop {
             if buf.capacity() < 8192 {
@@ -322,6 +336,13 @@ pub async fn relay_bidi_tracked(
                             }
                             if q_send.write_chunk(chunk).await.is_err() {
                                 break;
+                            }
+                            if !demoted {
+                                sent_bytes = sent_bytes.saturating_add(len);
+                                if sent_bytes >= INTERACTIVE_BYTES_THRESHOLD {
+                                    let _ = q_send.set_priority(PRIO_BULK);
+                                    demoted = true;
+                                }
                             }
                             if let Some(c) = &tx_bytes {
                                 c.fetch_add(len, Ordering::Relaxed);

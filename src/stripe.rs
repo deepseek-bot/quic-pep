@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::mpsc;
 
-use crate::proto::COPY_BUF_SIZE;
+use crate::proto::{COPY_BUF_SIZE, INTERACTIVE_BYTES_THRESHOLD, PRIO_BULK, PRIO_INTERACTIVE};
 
 pub const CTRL_JOIN_GROUP: u8 = 0x03;
 pub const STREAM_MP_TCP_V4: u8 = 0x24;
@@ -516,6 +516,9 @@ pub async fn relay_bidi_mp_client(
     let rx_bytes = stream_bytes;
 
     let t2q = async move {
+        let _ = q_send.set_priority(PRIO_INTERACTIVE);
+        let mut sent_bytes: usize = 0;
+        let mut demoted = false;
         let mut buf = BytesMut::with_capacity(COPY_BUF_SIZE);
         loop {
             if buf.capacity() < 8192 {
@@ -539,6 +542,13 @@ pub async fn relay_bidi_mp_client(
                             }
                             if q_send.write_chunk(chunk).await.is_err() {
                                 break;
+                            }
+                            if !demoted {
+                                sent_bytes = sent_bytes.saturating_add(len);
+                                if sent_bytes >= INTERACTIVE_BYTES_THRESHOLD {
+                                    let _ = q_send.set_priority(PRIO_BULK);
+                                    demoted = true;
+                                }
                             }
                             if let Some(c) = &tx_bytes {
                                 c.fetch_add(len, Ordering::Relaxed);
@@ -1420,6 +1430,9 @@ pub async fn relay_bidi_mp_server(
         let p_stats_w = p_stats.clone();
         let primary_writer = tokio::spawn(async move {
             let mut q_send = q_send;
+            let _ = q_send.set_priority(PRIO_INTERACTIVE);
+            let mut sent_bytes: usize = 0;
+            let mut demoted = false;
             let mut hdr_slab = BytesMut::with_capacity(HDR_SLAB_CAP);
             while let Some(frame) = p_rx.recv().await {
                 let sz = match &frame {
@@ -1429,6 +1442,13 @@ pub async fn relay_bidi_mp_server(
                 let res = write_stripe_frame(&mut q_send, &frame, &mut hdr_slab).await;
                 if sz > 0 {
                     p_stats_w.sub_queued(sz);
+                    if !demoted {
+                        sent_bytes = sent_bytes.saturating_add(sz);
+                        if sent_bytes >= INTERACTIVE_BYTES_THRESHOLD {
+                            let _ = q_send.set_priority(PRIO_BULK);
+                            demoted = true;
+                        }
+                    }
                 }
                 if res.is_err() {
                     return;
@@ -1587,6 +1607,7 @@ pub async fn relay_bidi_mp_server(
                                     // faster than a currently bloated primary lane.
                                     if ss.rtt_ms <= fastest_rtt + eff_open_diff {
                                         if let Ok(mut uni) = sib.conn.open_uni().await {
+                                            let _ = uni.set_priority(PRIO_BULK);
                                             let mut hdr = [0u8; 9];
                                             hdr[0] = UNI_STRIPE_MAGIC;
                                             hdr[1..9].copy_from_slice(&uid.to_be_bytes());
