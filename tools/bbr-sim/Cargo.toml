@@ -1,0 +1,16 @@
+[package]
+name = "bbr-sim"
+version = "0.2.0"
+edition = "2021"
+
+[dependencies]
+qstock = { path = "qstock" }
+qold = { path = "qold" }
+qmine = { path = "qmine" }
+qfix2 = { path = "qfix2" }
+bytes = "1"
+rcgen = "0.14"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+
+[profile.release]
+debug = false

@@ -98,3 +98,38 @@ jobs:
           path: |
             dist/quic-pep-aarch64-unknown-linux-musl
             dist/SHA256SUMS.txt
+
+  bbr-sim:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Prepare bbr-sim quinn-proto variants
+        run: |
+          set -euo pipefail
+          command -v patch >/dev/null || (sudo apt-get update && sudo apt-get install -y patch)
+          chmod +x tools/bbr-sim/setup.sh
+          tools/bbr-sim/setup.sh --prepare-only patches/quinn-proto-0.11.19.patch
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: tools/bbr-sim
+          cache-on-failure: true
+
+      - name: Build and run virtual-time bbr-sim suite
+        run: |
+          set -euo pipefail
+          cargo build --release --manifest-path tools/bbr-sim/Cargo.toml
+          tools/bbr-sim/target/release/bbr-sim suite=all | tee bbr-sim-report.txt
+          cat bbr-sim-report.txt >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload bbr-sim report
+        uses: actions/upload-artifact@v4
+        with:
+          name: bbr-sim-report
+          path: bbr-sim-report.txt

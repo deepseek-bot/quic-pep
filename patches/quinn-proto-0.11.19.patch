@@ -398,12 +398,12 @@
  
                      // Check whether the next datagram is blocked by pacing
                      let smoothed_rtt = self.path.rtt.get();
-+                    // Pacer refills at 1.25 * window / smoothed_rtt; keep ~13.6% user-space
-+                    // timer-jitter slack (divide by 1.10 instead of 1.25) so Pacer never
-+                    // under-delivers Cruise rate into a downward bandwidth spiral.
++                    // Pacer refills at 1.25 * window / smoothed_rtt; divide by 1.25 so
++                    // actual wire pacing rate matches BBR's target pacing_rate (1.00x)
++                    // without Cruise over-driving queues into bufferbloat or shallow drops.
 +                    let pacer_window = match self.path.congestion.pacing_rate() {
 +                        Some(bps) if bps > 0 && !smoothed_rtt.is_zero() => {
-+                            let w = (bps as u128 * smoothed_rtt.as_nanos()) / 1_100_000_000;
++                            let w = (bps as u128 * smoothed_rtt.as_nanos()) / 1_250_000_000;
 +                            w.clamp(self.path.current_mtu() as u128 * 4, u32::MAX as u128) as u64
 +                        }
 +                        _ => self.path.congestion.window(),
@@ -1071,8 +1071,8 @@
 +const CWND_GAIN: u64 = 512; // 2.0 * 256
 +const DRAIN_GAIN: u64 = 192; // 0.75 * 256
 +const FAST_UP_GAIN: u64 = 384; // 1.50 * 256
-+// 5-RTT ProbeBw cycle [1.25, 0.75, 1.0, 1.0, 1.0]: paired with Pacer 1.136x slack,
-+// 0.75 * 1.136 = 0.852 (BBRv3-equivalent smooth drain that cleanly empties standing queue).
++// 5-RTT ProbeBw cycle [1.25, 0.75, 1.0, 1.0, 1.0]: exact 1.00x average gain over
++// 5 RTTs when paired with exact 1.00x Pacer scaling (clean drain, minimal standing queue).
 +const PACING_GAIN: [u64; 5] = [320, 192, 256, 256, 256];
 +
 +const K_ROUND_TRIPS_WITHOUT_GROWTH_BEFORE_EXITING_STARTUP: u8 = 3;
