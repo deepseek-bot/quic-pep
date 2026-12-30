@@ -127,7 +127,7 @@ macro_rules! flow {
                                         got += c.bytes.len() as u64;
                                     }
                                     let _ = chunks.finalize();
-                                }
+                                };
                             }
                         }
                         loop {
