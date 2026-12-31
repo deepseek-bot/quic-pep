@@ -4,14 +4,14 @@ use quinn::{Connection, RecvStream, SendStream, VarInt};
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::future::poll_fn;
 use std::io::IoSlice;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, OnceLock, Weak};
 use std::task::Poll;
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::mpsc;
 
-use crate::proto::COPY_BUF_SIZE;
+use crate::proto::{COPY_BUF_SIZE, INTERACTIVE_BYTES_THRESHOLD, PRIO_BULK, PRIO_INTERACTIVE};
 
 pub const CTRL_JOIN_GROUP: u8 = 0x03;
 pub const STREAM_MP_TCP_V4: u8 = 0x24;
@@ -516,6 +516,9 @@ pub async fn relay_bidi_mp_client(
     let rx_bytes = stream_bytes;
 
     let t2q = async move {
+        let _ = q_send.set_priority(PRIO_INTERACTIVE);
+        let mut sent_bytes: usize = 0;
+        let mut demoted = false;
         let mut buf = BytesMut::with_capacity(COPY_BUF_SIZE);
         loop {
             if buf.capacity() < 8192 {
@@ -532,13 +535,24 @@ pub async fn relay_bidi_mp_client(
                             let chunk = buf.split().freeze();
                             let len = chunk.len();
                             if let Some(lim) = &uplink {
-                                tokio::select! {
-                                    _ = lim.acquire(len) => {}
-                                    _ = q_send.stopped() => break,
+                                if demoted {
+                                    tokio::select! {
+                                        _ = lim.acquire(len) => {}
+                                        _ = q_send.stopped() => break,
+                                    }
+                                } else {
+                                    lim.record_interactive(len);
                                 }
                             }
                             if q_send.write_chunk(chunk).await.is_err() {
                                 break;
+                            }
+                            if !demoted {
+                                sent_bytes = sent_bytes.saturating_add(len);
+                                if sent_bytes >= INTERACTIVE_BYTES_THRESHOLD {
+                                    let _ = q_send.set_priority(PRIO_BULK);
+                                    demoted = true;
+                                }
                             }
                             if let Some(c) = &tx_bytes {
                                 c.fetch_add(len, Ordering::Relaxed);
@@ -1018,6 +1032,11 @@ impl ServerPathStats {
         self.queued_bytes.fetch_sub(n, Ordering::Relaxed);
     }
 
+    #[cfg(test)]
+    pub fn queued_bytes(&self) -> usize {
+        self.queued_bytes.load(Ordering::Relaxed)
+    }
+
     pub fn snapshot(&self, conn: &Connection) -> ServerPathSnapshot {
         let s = conn.stats();
         let q_bytes = self.queued_bytes.load(Ordering::Relaxed);
@@ -1167,6 +1186,51 @@ impl ServerPathStats {
             bytes_in_flight,
             stall_ms,
             spurious_events: s.path.spurious_loss_events,
+        }
+    }
+}
+
+/// RAII wrapper around a `StripeFrame` queued on a server path writer channel.
+/// Guarantees `ServerPathStats::queued_bytes` is decremented on write completion,
+/// channel send failure, early writer exit (e.g. client TCP RST / STOP_SENDING),
+/// or task abort — preventing permanent `queued_bytes` leaks that would disable
+/// `--stripe` on subsequent transfers over the same QUIC tunnel.
+struct QueuedFrame {
+    frame: StripeFrame,
+    bytes: usize,
+    stats: Arc<ServerPathStats>,
+}
+
+impl QueuedFrame {
+    fn new(frame: StripeFrame, stats: Arc<ServerPathStats>) -> Self {
+        let bytes = match &frame {
+            StripeFrame::Chunk { data, .. } => data.len(),
+            StripeFrame::Eof { .. } => 0,
+        };
+        if bytes > 0 {
+            stats.add_queued(bytes);
+        }
+        Self {
+            frame,
+            bytes,
+            stats,
+        }
+    }
+
+    fn into_frame(mut self) -> StripeFrame {
+        if self.bytes > 0 {
+            self.stats.sub_queued(self.bytes);
+            self.bytes = 0;
+        }
+        std::mem::replace(&mut self.frame, StripeFrame::Eof { seq: 0 })
+    }
+}
+
+impl Drop for QueuedFrame {
+    fn drop(&mut self) {
+        if self.bytes > 0 {
+            self.stats.sub_queued(self.bytes);
+            self.bytes = 0;
         }
     }
 }
@@ -1416,21 +1480,28 @@ pub async fn relay_bidi_mp_server(
     // Downlink: target TCP -> primary + up to N-1 healthy sibling uni-streams once >256 KiB
     let t2q = async move {
         let p_stats = primary_stats.unwrap_or_else(|| Arc::new(ServerPathStats::new(&primary_conn)));
-        let (p_tx, mut p_rx) = mpsc::channel::<StripeFrame>(PATH_CHANNEL_CAP);
-        let p_stats_w = p_stats.clone();
+        let stream_cancelled = Arc::new(AtomicBool::new(false));
+        let (p_tx, mut p_rx) = mpsc::channel::<QueuedFrame>(PATH_CHANNEL_CAP);
+        let cancelled_p = stream_cancelled.clone();
         let primary_writer = tokio::spawn(async move {
             let mut q_send = q_send;
+            let _ = q_send.set_priority(PRIO_INTERACTIVE);
+            let mut sent_bytes: usize = 0;
+            let mut demoted = false;
             let mut hdr_slab = BytesMut::with_capacity(HDR_SLAB_CAP);
-            while let Some(frame) = p_rx.recv().await {
-                let sz = match &frame {
-                    StripeFrame::Chunk { data, .. } => data.len(),
-                    StripeFrame::Eof { .. } => 0,
-                };
-                let res = write_stripe_frame(&mut q_send, &frame, &mut hdr_slab).await;
-                if sz > 0 {
-                    p_stats_w.sub_queued(sz);
+            while let Some(qf) = p_rx.recv().await {
+                let sz = qf.bytes;
+                let res = write_stripe_frame(&mut q_send, &qf.frame, &mut hdr_slab).await;
+                drop(qf);
+                if sz > 0 && !demoted {
+                    sent_bytes = sent_bytes.saturating_add(sz);
+                    if sent_bytes >= INTERACTIVE_BYTES_THRESHOLD {
+                        let _ = q_send.set_priority(PRIO_BULK);
+                        demoted = true;
+                    }
                 }
                 if res.is_err() {
+                    cancelled_p.store(true, Ordering::Relaxed);
                     return;
                 }
             }
@@ -1439,7 +1510,7 @@ pub async fn relay_bidi_mp_server(
 
         struct SecHandle {
             peer: GroupPeer,
-            tx: mpsc::Sender<StripeFrame>,
+            tx: mpsc::Sender<QueuedFrame>,
             task: tokio::task::JoinHandle<()>,
             loss_bad_since: Option<Instant>,
             rtt_bad_since: Option<Instant>,
@@ -1448,6 +1519,7 @@ pub async fn relay_bidi_mp_server(
         let mut secs: Vec<SecHandle> = Vec::new();
         let mut last_sec_try: Option<Instant> = None;
         let mut bulk_handle: Option<BulkActivityHandle> = None;
+        let mut stream_aborted = false;
 
         let mut buf = BytesMut::with_capacity(COPY_BUF_SIZE);
         let mut seq: u64 = 0;
@@ -1462,11 +1534,17 @@ pub async fn relay_bidi_mp_server(
                     // Before closing primary on TCP EOF, briefly monitor active secondary
                     // lanes so a silent blackhole on the tail of a transfer still gets
                     // rescued onto primary instead of hanging EOF for 25s.
-                    if !secs.is_empty() && primary_conn.close_reason().is_none() {
+                    if !secs.is_empty()
+                        && primary_conn.close_reason().is_none()
+                        && !p_tx.is_closed()
+                        && !stream_cancelled.load(Ordering::Relaxed)
+                    {
                         let eof_deadline = Instant::now() + Duration::from_secs(4);
                         while !secs.is_empty()
                             && Instant::now() < eof_deadline
                             && primary_conn.close_reason().is_none()
+                            && !p_tx.is_closed()
+                            && !stream_cancelled.load(Ordering::Relaxed)
                         {
                             let mut any_in_flight = false;
                             let mut i = 0;
@@ -1480,13 +1558,15 @@ pub async fn relay_bidi_mp_server(
                                         old.peer.stats.record_high_loss_eviction();
                                     }
                                     let mut rescued = 0usize;
-                                    for (rf, rsz) in old.recent_sent.drain_frames(
+                                    for (rf, _rsz) in old.recent_sent.drain_frames(
                                         Instant::now(),
                                         Duration::from_secs(RESCUE_MAX_AGE_SECS),
                                     ) {
-                                        p_stats.add_queued(rsz);
-                                        if p_tx.send(rf).await.is_err() {
-                                            p_stats.sub_queued(rsz);
+                                        if p_tx
+                                            .send(QueuedFrame::new(rf, p_stats.clone()))
+                                            .await
+                                            .is_err()
+                                        {
                                             break;
                                         }
                                         rescued += 1;
@@ -1514,7 +1594,9 @@ pub async fn relay_bidi_mp_server(
                             tokio::time::sleep(Duration::from_millis(50)).await;
                         }
                     }
-                    let _ = p_tx.send(StripeFrame::Eof { seq }).await;
+                    let _ = p_tx
+                        .send(QueuedFrame::new(StripeFrame::Eof { seq }, p_stats.clone()))
+                        .await;
                     break;
                 }
                 Ok(_) => {
@@ -1587,37 +1669,38 @@ pub async fn relay_bidi_mp_server(
                                     // faster than a currently bloated primary lane.
                                     if ss.rtt_ms <= fastest_rtt + eff_open_diff {
                                         if let Ok(mut uni) = sib.conn.open_uni().await {
+                                            let _ = uni.set_priority(PRIO_BULK);
                                             let mut hdr = [0u8; 9];
                                             hdr[0] = UNI_STRIPE_MAGIC;
                                             hdr[1..9].copy_from_slice(&uid.to_be_bytes());
                                             if uni.write_all(&hdr).await.is_ok() {
                                                 let (s_tx, mut s_rx) =
-                                                    mpsc::channel::<StripeFrame>(PATH_CHANNEL_CAP);
-                                                let s_stats_w = sib.stats.clone();
+                                                    mpsc::channel::<QueuedFrame>(PATH_CHANNEL_CAP);
+                                                let cancelled_s = stream_cancelled.clone();
                                                 let task = tokio::spawn(async move {
                                                     let mut hdr_slab =
                                                         BytesMut::with_capacity(HDR_SLAB_CAP);
-                                                    while let Some(frame) = s_rx.recv().await {
-                                                        let sz = match &frame {
-                                                            StripeFrame::Chunk { data, .. } => {
-                                                                data.len()
-                                                            }
-                                                            StripeFrame::Eof { .. } => 0,
-                                                        };
+                                                    while let Some(qf) = s_rx.recv().await {
+                                                        if cancelled_s.load(Ordering::Relaxed) {
+                                                            let _ = uni.reset(VarInt::from_u32(0));
+                                                            return;
+                                                        }
                                                         let res = write_stripe_frame(
                                                             &mut uni,
-                                                            &frame,
+                                                            &qf.frame,
                                                             &mut hdr_slab,
                                                         )
                                                         .await;
-                                                        if sz > 0 {
-                                                            s_stats_w.sub_queued(sz);
-                                                        }
+                                                        drop(qf);
                                                         if res.is_err() {
                                                             return;
                                                         }
                                                     }
-                                                    let _ = uni.finish();
+                                                    if cancelled_s.load(Ordering::Relaxed) {
+                                                        let _ = uni.reset(VarInt::from_u32(0));
+                                                    } else {
+                                                        let _ = uni.finish();
+                                                    }
                                                 });
                                                 secs.push(SecHandle {
                                                     peer: sib,
@@ -1651,7 +1734,10 @@ pub async fn relay_bidi_mp_server(
                         let mut frame_opt = Some(frame);
                         let mut primary_dead = false;
                         'dispatch: loop {
-                            if primary_conn.close_reason().is_some() {
+                            if primary_conn.close_reason().is_some()
+                                || p_tx.is_closed()
+                                || stream_cancelled.load(Ordering::Relaxed)
+                            {
                                 primary_dead = true;
                                 break 'dispatch;
                             }
@@ -1766,12 +1852,14 @@ pub async fn relay_bidi_mp_server(
                                                 (ss.rtt_ms * 2.0 / 1000.0).clamp(0.60, 2.00),
                                             )
                                         };
-                                        for (rf, rsz) in
+                                        for (rf, _rsz) in
                                             old.recent_sent.drain_frames(Instant::now(), rescue_age)
                                         {
-                                            p_stats.add_queued(rsz);
-                                            if p_tx.send(rf).await.is_err() {
-                                                p_stats.sub_queued(rsz);
+                                            if p_tx
+                                                .send(QueuedFrame::new(rf, p_stats.clone()))
+                                                .await
+                                                .is_err()
+                                            {
                                                 primary_dead = true;
                                                 break;
                                             }
@@ -1810,9 +1898,11 @@ pub async fn relay_bidi_mp_server(
 
                             if secs.is_empty() {
                                 let f = frame_opt.take().unwrap();
-                                p_stats.add_queued(len);
-                                if p_tx.send(f).await.is_err() {
-                                    p_stats.sub_queued(len);
+                                if p_tx
+                                    .send(QueuedFrame::new(f, p_stats.clone()))
+                                    .await
+                                    .is_err()
+                                {
                                     primary_dead = true;
                                 }
                                 break 'dispatch;
@@ -1827,9 +1917,11 @@ pub async fn relay_bidi_mp_server(
                             if let Some(chosen) = pick_best_stripe_lane(&cands, len) {
                                 let f = frame_opt.take().unwrap();
                                 if chosen == 0 {
-                                    p_stats.add_queued(len);
-                                    if p_tx.send(f).await.is_err() {
-                                        p_stats.sub_queued(len);
+                                    if p_tx
+                                        .send(QueuedFrame::new(f, p_stats.clone()))
+                                        .await
+                                        .is_err()
+                                    {
                                         primary_dead = true;
                                     }
                                     break 'dispatch;
@@ -1837,35 +1929,39 @@ pub async fn relay_bidi_mp_server(
                                     let s_idx = chosen - 1;
                                     let rescue_copy = f.clone();
                                     let sec_snap = sec_snaps[s_idx];
-                                    secs[s_idx].peer.stats.add_queued(len);
-                                    if let Err(send_err) = secs[s_idx].tx.send(f).await {
+                                    let qf = QueuedFrame::new(f, secs[s_idx].peer.stats.clone());
+                                    if let Err(send_err) = secs[s_idx].tx.send(qf).await {
                                         // Secondary failed mid-stream: rescue recent frames & resend on primary!
-                                        secs[s_idx].peer.stats.sub_queued(len);
-                                        let recovered = send_err.0;
+                                        let recovered = send_err.0.into_frame();
                                         let mut old = secs.swap_remove(s_idx);
                                         drop(old.tx);
                                         tokio::spawn(async move {
                                             let _ = old.task.await;
                                         });
-                                        if primary_conn.close_reason().is_none() {
+                                        if primary_conn.close_reason().is_none() && !p_tx.is_closed()
+                                        {
                                             let rescue_age =
                                                 Duration::from_secs(RESCUE_MAX_AGE_SECS);
-                                            for (rf, rsz) in old
+                                            for (rf, _rsz) in old
                                                 .recent_sent
                                                 .drain_frames(Instant::now(), rescue_age)
                                             {
-                                                p_stats.add_queued(rsz);
-                                                if p_tx.send(rf).await.is_err() {
-                                                    p_stats.sub_queued(rsz);
+                                                if p_tx
+                                                    .send(QueuedFrame::new(rf, p_stats.clone()))
+                                                    .await
+                                                    .is_err()
+                                                {
                                                     primary_dead = true;
                                                     break;
                                                 }
                                             }
                                         }
                                         if !primary_dead {
-                                            p_stats.add_queued(len);
-                                            if p_tx.send(recovered).await.is_err() {
-                                                p_stats.sub_queued(len);
+                                            if p_tx
+                                                .send(QueuedFrame::new(recovered, p_stats.clone()))
+                                                .await
+                                                .is_err()
+                                            {
                                                 primary_dead = true;
                                             }
                                         }
@@ -1895,20 +1991,30 @@ pub async fn relay_bidi_mp_server(
                             }
                         }
                         if primary_dead {
+                            stream_aborted = true;
                             break;
                         }
                     } else {
-                        p_stats.add_queued(len);
-                        if p_tx.send(frame).await.is_err() {
-                            p_stats.sub_queued(len);
+                        if p_tx
+                            .send(QueuedFrame::new(frame, p_stats.clone()))
+                            .await
+                            .is_err()
+                        {
+                            stream_aborted = true;
                             break;
                         }
                     }
                 }
-                Err(_) => break,
+                Err(_) => {
+                    stream_aborted = true;
+                    break;
+                }
             }
         }
 
+        if stream_aborted {
+            stream_cancelled.store(true, Ordering::Relaxed);
+        }
         drop(p_tx);
         for s in secs {
             drop(s.tx);
@@ -2274,6 +2380,63 @@ mod tests {
             assert_eq!(hub.global_reorder_bytes(), 6 * 1024 * 1024);
         }
         assert_eq!(hub.global_reorder_bytes(), 0);
+    }
+
+    #[test]
+    fn queued_frame_raii_releases_bytes_on_early_channel_drop() {
+        let stats = Arc::new(ServerPathStats {
+            inner: StdMutex::new(ServerPathInner {
+                last_sample: Instant::now(),
+                prev_tx_bytes: 0,
+                prev_sent_pkts: 0,
+                prev_lost_pkts: 0,
+                prev_acked_bytes: 0,
+                last_ack_progress: Instant::now(),
+                prev_spurious_events: 0,
+                last_spurious_at: None,
+                ewma_tx_bps: 40_000_000.0,
+                ewma_loss: 0.0,
+                last_rtt_ms: 150.0,
+                high_loss_strikes: 0,
+                cooldown_until: None,
+                last_high_loss_at: None,
+                clean_pkts_since_strike: 0,
+            }),
+            queued_bytes: AtomicUsize::new(0),
+        });
+
+        let (tx, mut rx) = mpsc::channel::<QueuedFrame>(PATH_CHANNEL_CAP);
+        for seq in 0u64..4 {
+            let f = StripeFrame::Chunk {
+                seq,
+                data: Bytes::from(vec![0x42u8; 65536]),
+            };
+            tx.try_send(QueuedFrame::new(f, stats.clone())).unwrap();
+        }
+        assert_eq!(stats.queued_bytes(), 4 * 65536);
+
+        // Simulate writer failing on first frame and returning early while 3 frames remain queued
+        let first = rx.try_recv().unwrap();
+        drop(first);
+        assert_eq!(stats.queued_bytes(), 3 * 65536);
+        drop(rx);
+        assert_eq!(
+            stats.queued_bytes(),
+            0,
+            "dropping channel with buffered frames must release all queued_bytes"
+        );
+
+        // Verify into_frame() transfers ownership without double-subtracting
+        let qf = QueuedFrame::new(
+            StripeFrame::Chunk {
+                seq: 9,
+                data: Bytes::from(vec![1u8; 4096]),
+            },
+            stats.clone(),
+        );
+        assert_eq!(stats.queued_bytes(), 4096);
+        let _recovered = qf.into_frame();
+        assert_eq!(stats.queued_bytes(), 0);
     }
 
     #[tokio::test]

@@ -74,6 +74,17 @@ impl UplinkLimiter {
         self.rate_bps.load(Ordering::Relaxed) as f64 / 1_000_000.0
     }
 
+    /// Account interactive stream bytes (< 256 KiB) for telemetry without sleeping on
+    /// the bulk token bucket, so HTTP requests, TLS handshakes, SSH keystrokes, and
+    /// gaming traffic are never blocked up to 250ms behind a saturated bulk upload.
+    #[inline]
+    pub fn record_interactive(&self, bytes: usize) {
+        if bytes > 0 {
+            self.tx_bytes_window
+                .fetch_add(bytes as u64, Ordering::Relaxed);
+        }
+    }
+
     /// Reserve `bytes` from the shared dynamic uplink token bucket.
     /// Small interactive bursts (ACKs, HTTP GET, TLS handshakes, gaming) complete
     /// immediately with 0ms sleep; sustained bulk uploads exceeding the dynamic cap
@@ -534,5 +545,19 @@ mod tests {
             "weak uplink should recover gently under +115ms jitter, got {:.1}M",
             lim.current_rate_mbps()
         );
+    }
+
+    #[test]
+    fn interactive_recording_accounts_tx_without_touching_bulk_deficit() {
+        let lim = UplinkLimiter::new();
+        {
+            // Simulate a deeply saturated bulk upload pushing tokens negative
+            let mut g = lim.bucket.lock().unwrap();
+            g.tokens = -500_000.0;
+        }
+        lim.record_interactive(4096);
+        assert_eq!(lim.tx_bytes_window.load(Ordering::Relaxed), 4096);
+        // Bulk token bucket remains untouched while interactive bytes bypass sleep
+        assert_eq!(lim.bucket.lock().unwrap().tokens, -500_000.0);
     }
 }

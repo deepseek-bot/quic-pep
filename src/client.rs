@@ -5,7 +5,7 @@ use crate::proto::{
     decode_pong_stats_payload, load_psk, parse_port_range, relay_bidi_tracked,
     write_mp_relay_header, write_relay_header, PeerDownlinkStats, RelayTarget, ALPN_H3,
     CTRL_AUTH_OK, CTRL_MAGIC, CTRL_PING, CTRL_PONG, CTRL_PONG_STATS, PING_FLAG_WANT_STATS,
-    PSK_LEN,
+    PRIO_CTRL, PRIO_INTERACTIVE, PSK_LEN,
 };
 use crate::sock::{bind_tproxy_v4, bind_tproxy_v6, bind_udp_socket, tune_tcp};
 use crate::stripe::{
@@ -71,8 +71,8 @@ impl PathKind {
 }
 
 const HB_INTERVAL_OK: Duration = Duration::from_secs(3);
-const HB_INTERVAL_MISS: Duration = Duration::from_secs(1);
-const HB_TIMEOUT: Duration = Duration::from_secs(4);
+const HB_INTERVAL_MISS: Duration = Duration::from_millis(500);
+const HB_TIMEOUT: Duration = Duration::from_millis(2500);
 const HB_MAX_MISSES: u32 = 3;
 
 const IPV4_PROBATION_PINGS: u32 = 4;
@@ -121,6 +121,7 @@ struct PathMetrics {
     health: f64,
     ramp_progress: f64,
     hb_misses: u32,
+    tx_stall_ms: f64,
     last_measured_at: Option<Instant>,
     last_explore_at: Option<Instant>,
     connected_at: Instant,
@@ -152,6 +153,7 @@ struct TelemetrySample {
     conn_rtt_ms: Option<f64>,
     loss_rate: f64,
     black_holes: u64,
+    tx_stall_ms: f64,
     busy_streams: usize,
     ramp_secs: u64,
     now: Instant,
@@ -180,6 +182,7 @@ impl PathMetrics {
             health: 1.0,
             ramp_progress: initial_ramp.clamp(RAMP_INITIAL_RECOVERY, 1.0),
             hb_misses: 0,
+            tx_stall_ms: 0.0,
             last_measured_at: None,
             last_explore_at: None,
             connected_at: now,
@@ -222,6 +225,7 @@ impl PathMetrics {
             self.base_rtt_ms = 0.65 * self.base_rtt_ms + 0.35 * sample;
         }
         self.hb_misses = 0;
+        self.tx_stall_ms = 0.0;
 
         if let Some(ps) = peer_stats {
             let reported = ps.loss_rate.clamp(0.0, 1.0);
@@ -257,6 +261,7 @@ impl PathMetrics {
         let alpha = (dt / (dt + 0.6)).clamp(0.20, 0.65);
         self.rx_mbps = (1.0 - alpha) * self.rx_mbps + alpha * s.inst_rx_mbps;
         self.tx_mbps = (1.0 - alpha) * self.tx_mbps + alpha * s.inst_tx_mbps;
+        self.tx_stall_ms = s.tx_stall_ms;
         let load_mbps = self.rx_mbps.max(self.tx_mbps);
         let inst_load_mbps = s.inst_rx_mbps.max(s.inst_tx_mbps);
 
@@ -319,6 +324,11 @@ impl PathMetrics {
         // Fast headroom-aware downlink bandwidth estimator (BBR-style delivery + queueing feedback).
         // Driven strictly by downlink (`rx_mbps`) so pure-upload cellular congestion (or asym-v4
         // IPv6-routed uplink traffic) never overwrites or crushes a path's downlink capacity estimate.
+        // Treat `--stripe`-loaded secondary lanes (`inst_rx_mbps >= 5.0`) symmetrically with
+        // primary-owned busy streams, and cap speculative flat-RTT upward probing at +20% above
+        // proven delivery so smooth low-queue BBR cannot hallucinate phantom headroom on a
+        // saturated high-RTT lane and hijack interactive short flows.
+        let eff_busy = s.busy_streams.max(usize::from(s.inst_rx_mbps >= 5.0));
         if s.inst_rx_mbps >= 2.0 {
             self.last_measured_at = Some(s.now);
             let congested = s.black_holes > 0
@@ -330,7 +340,7 @@ impl PathMetrics {
                 // Immediately lift estimate when path proves higher downlink delivery rate
                 self.est_bw_mbps = (0.35 * self.est_bw_mbps + 0.65 * s.inst_rx_mbps)
                     .min(MAX_BW_EST_MBPS);
-            } else if congested && s.busy_streams >= 1 {
+            } else if congested && eff_busy >= 1 {
                 // Queue buildup or loss under active downlink load -> converge onto true bottleneck capacity
                 let pull = if s.black_holes > 0 || eff_loss > 0.05 {
                     0.30
@@ -340,14 +350,20 @@ impl PathMetrics {
                 self.est_bw_mbps = ((1.0 - pull) * self.est_bw_mbps
                     + pull * self.rx_mbps.max(MIN_BW_EST_MBPS))
                 .max(MIN_BW_EST_MBPS);
-            } else if s.busy_streams >= 1
+            } else if eff_busy >= 1
                 && self.rx_mbps >= self.est_bw_mbps * 0.65
                 && queue_inflation < 0.10
                 && eff_loss < 0.01
             {
-                // Clean downlink delivery approaching estimate with flat RTT -> probe remaining headroom upward
-                let growth = (self.est_bw_mbps * 0.12 + 3.0) * dt;
-                self.est_bw_mbps = (self.est_bw_mbps + growth).min(MAX_BW_EST_MBPS);
+                // Clean downlink delivery approaching estimate with flat RTT -> probe remaining
+                // headroom upward, bounded to +20% (or +10M) above proven delivery rate.
+                let probe_ceiling = (self.rx_mbps * 1.20)
+                    .max(self.rx_mbps + 10.0)
+                    .min(MAX_BW_EST_MBPS);
+                if self.est_bw_mbps < probe_ceiling {
+                    let growth = (self.est_bw_mbps * 0.12 + 3.0) * dt;
+                    self.est_bw_mbps = (self.est_bw_mbps + growth).min(probe_ceiling);
+                }
             } else if s.busy_streams >= 2 && self.rx_mbps < self.est_bw_mbps * 0.80 {
                 // Multiple active downlink streams plateauing below estimate -> gently tighten estimate
                 let decay = 0.10 * dt.min(1.0);
@@ -481,6 +497,8 @@ impl ActivePath {
     fn snapshot(&self, now: Instant) -> PathSnapshot {
         let mut m = self.metrics.lock().unwrap();
         let recent_opens = m.prune_recent_opens(now);
+        let stall_thresh_ms = (m.base_rtt_ms * 3.5).clamp(1500.0, 2500.0);
+        let suspect = m.hb_misses > 0 || m.tx_stall_ms >= stall_thresh_ms;
         PathSnapshot {
             rtt_ms: m.rtt_ms,
             jitter_ms: m.jitter_ms,
@@ -490,6 +508,7 @@ impl ActivePath {
             loss_rate: m.peer_dl_loss,
             health: m.health,
             ramp_progress: m.ramp_progress,
+            suspect,
             open_streams: self.open_streams.load(Ordering::Relaxed),
             busy_streams: self.busy_streams.load(Ordering::Relaxed),
             recent_opens,
@@ -509,6 +528,7 @@ struct PathSnapshot {
     loss_rate: f64,
     health: f64,
     ramp_progress: f64,
+    suspect: bool,
     open_streams: usize,
     busy_streams: usize,
     recent_opens: usize,
@@ -560,13 +580,26 @@ fn path_score(me: &PathSnapshot, peer: &PathSnapshot, now: Instant) -> (f64, boo
     let my_cap = effective_capacity(me);
     let my_usage = committed_usage(me, my_cap);
     let headroom = (my_cap - my_usage).max(0.0);
-    let fair_share = my_cap / (me.active_streams() as f64 + 1.0);
+    // Secondary `--stripe` uni-streams saturate a peer lane without registering a local
+    // `OpenStreamGuard` on it. Treat any lane already carrying substantial traffic
+    // (>= 5 Mbps or >= 25% of effective capacity) as having at least 1 active stream so it
+    // does not claim an inflated `cap / 1` fair share or phantom UCB exploration bonus and
+    // hijack interactive short flows onto a higher-RTT path.
+    let measured_bw = me.rx_mbps.max(me.tx_mbps);
+    let eff_streams = if me.active_streams() == 0
+        && (measured_bw >= 5.0 || my_usage >= my_cap * 0.25)
+    {
+        1
+    } else {
+        me.active_streams()
+    };
+    let fair_share = my_cap / (eff_streams as f64 + 1.0);
     let base_bw = 0.65 * headroom + 0.35 * fair_share;
 
     let mut explore_bonus = 0.0;
-    // Allow UCB exploration whenever the path is not degraded by misses/loss/blackholes
-    // (health >= 0.60 tolerates normal cellular idle RTT jitter while excluding broken lanes).
-    if me.active_streams() == 0 && me.health >= 0.60 {
+    // Allow UCB exploration whenever the path is genuinely idle and not degraded by
+    // misses/loss/blackholes (health >= 0.60 tolerates normal cellular idle RTT jitter).
+    if eff_streams == 0 && me.health >= 0.60 {
         let peer_cap = effective_capacity(peer);
         let peer_usage = committed_usage(peer, peer_cap);
         let peer_util = (peer_usage / peer_cap).clamp(0.0, 1.0);
@@ -620,11 +653,23 @@ fn decide_best_lanes(
         return Some((0, None, false));
     }
 
-    let mut allowed: Vec<usize> = (0..n)
+    // Soft-quarantine suspect lanes (heartbeat miss or active TX ACK stall >= 1.5..2.5s)
+    // whenever at least one healthy lane is online so new TCP streams avoid a blackholing
+    // lane within ~1.5s instead of waiting for full 3-miss teardown.
+    let healthy: Vec<usize> = (0..n).filter(|&i| !candidates[i].suspect).collect();
+    let pool = if !healthy.is_empty() {
+        healthy
+    } else {
+        (0..n).collect()
+    };
+
+    let mut allowed: Vec<usize> = pool
+        .iter()
+        .copied()
         .filter(|&i| candidates[i].is_under_ramp_cap())
         .collect();
     if allowed.is_empty() {
-        allowed = (0..n).collect();
+        allowed = pool;
     }
 
     let score_for = |i: usize| -> (f64, bool) {
@@ -1108,6 +1153,7 @@ async fn dial_and_auth(
         tokio::time::timeout(Duration::from_secs(3), conn.open_bi())
             .await
             .context("open control stream timeout")??;
+    let _ = ctrl_send.set_priority(PRIO_CTRL);
 
     let mut auth = [0u8; 4 + PSK_LEN];
     auth[..4].copy_from_slice(&CTRL_MAGIC);
@@ -1221,6 +1267,7 @@ async fn monitor_heartbeat(
     mut hb: HeartbeatClient,
     desc: String,
     metrics: Option<Arc<StdMutex<PathMetrics>>>,
+    stall_notify: Option<Arc<Notify>>,
 ) {
     let mut consecutive_misses = 0u32;
 
@@ -1230,12 +1277,21 @@ async fn monitor_heartbeat(
         } else {
             HB_INTERVAL_MISS
         };
+        let stall_fut = async {
+            match &stall_notify {
+                Some(n) => n.notified().await,
+                None => std::future::pending::<()>().await,
+            }
+        };
         tokio::select! {
             _ = conn.closed() => {
                 eprintln!("WARN QUIC connection {} closed by transport", desc);
                 break;
             }
             _ = tokio::time::sleep(wait) => {}
+            _ = stall_fut, if consecutive_misses == 0 => {
+                eprintln!("WARN TX ACK stall detected on {}; triggering immediate heartbeat check", desc);
+            }
         }
 
         tokio::select! {
@@ -1277,9 +1333,16 @@ async fn monitor_heartbeat(
     }
 }
 
-async fn run_path_telemetry(path: Arc<ActivePath>, ramp_secs: u64) {
+async fn run_path_telemetry(
+    path: Arc<ActivePath>,
+    ramp_secs: u64,
+    stall_notify: Arc<Notify>,
+) {
     let mut prev_stats = path.conn.stats();
+    let mut prev_acked_bytes = prev_stats.path.acked_bytes;
     let mut prev_tick = Instant::now();
+    let mut last_ack_progress = prev_tick;
+    let mut stall_notified = false;
 
     loop {
         tokio::select! {
@@ -1292,6 +1355,16 @@ async fn run_path_telemetry(path: Arc<ActivePath>, ramp_secs: u64) {
         prev_tick = now;
 
         let stats = path.conn.stats();
+        if stats.path.acked_bytes > prev_acked_bytes || stats.path.bytes_in_flight == 0 {
+            prev_acked_bytes = stats.path.acked_bytes;
+            last_ack_progress = now;
+            stall_notified = false;
+        }
+        let tx_stall_ms = if stats.path.bytes_in_flight > 0 {
+            now.duration_since(last_ack_progress).as_secs_f64() * 1000.0
+        } else {
+            0.0
+        };
         let d_rx = stats.udp_rx.bytes.saturating_sub(prev_stats.udp_rx.bytes);
         let d_tx = stats.udp_tx.bytes.saturating_sub(prev_stats.udp_tx.bytes);
         let d_sent = stats
@@ -1329,11 +1402,20 @@ async fn run_path_telemetry(path: Arc<ActivePath>, ramp_secs: u64) {
             conn_rtt_ms,
             loss_rate,
             black_holes: d_bh,
+            tx_stall_ms,
             busy_streams: busy,
             ramp_secs,
             now,
         };
-        path.metrics.lock().unwrap().update_telemetry(&sample);
+        let stall_thresh_ms = {
+            let mut m = path.metrics.lock().unwrap();
+            m.update_telemetry(&sample);
+            (m.base_rtt_ms * 3.5).clamp(1500.0, 2500.0)
+        };
+        if tx_stall_ms >= stall_thresh_ms && !stall_notified {
+            stall_notified = true;
+            stall_notify.notify_one();
+        }
     }
 }
 
@@ -1904,7 +1986,12 @@ async fn supervise_dual_path(
         nft.sync_with_state(&state).await;
 
         let connected_at = Instant::now();
-        let telem_task = tokio::spawn(run_path_telemetry(active_path.clone(), ramp_secs));
+        let stall_notify = Arc::new(Notify::new());
+        let telem_task = tokio::spawn(run_path_telemetry(
+            active_path.clone(),
+            ramp_secs,
+            stall_notify.clone(),
+        ));
 
         let mut rotated_to_direct = false;
         if let Some(handle) = asym_handle {
@@ -1935,6 +2022,7 @@ async fn supervise_dual_path(
                     sess.hb,
                     desc,
                     Some(active_path.metrics.clone()),
+                    Some(stall_notify.clone()),
                 ) => {}
                 direct_sess = &mut direct_fut => {
                     eprintln!(
@@ -1967,6 +2055,7 @@ async fn supervise_dual_path(
                 sess.hb,
                 desc,
                 Some(active_path.metrics.clone()),
+                Some(stall_notify.clone()),
             )
             .await;
             telem_task.abort();
@@ -2380,6 +2469,7 @@ async fn manage_tunnels_failover(
                 cur_sess.hb,
                 desc.clone(),
                 None,
+                None,
             ));
 
             if is_primary {
@@ -2650,6 +2740,7 @@ async fn handle_tproxy_tcp(
 
     let chosen_id = chosen.stable_id;
     let (active_path, mut q_send, q_recv) = open_stream_with_fallback(chosen, backup).await?;
+    let _ = q_send.set_priority(PRIO_INTERACTIVE);
     if active_path.stable_id != chosen_id {
         let tok = active_path.metrics.lock().unwrap().record_open(Instant::now());
         _recent_guard = RecentOpenGuard::new(active_path.metrics.clone(), tok);
@@ -2724,6 +2815,7 @@ mod tests {
             loss_rate: 0.0,
             health,
             ramp_progress: ramp,
+            suspect: false,
             open_streams: open,
             busy_streams: busy,
             recent_opens: recent,
@@ -2764,6 +2856,7 @@ mod tests {
                 conn_rtt_ms: Some(238.0),
                 loss_rate: 0.0,
                 black_holes: 0,
+                tx_stall_ms: 0.0,
                 busy_streams: 2,
                 ramp_secs: 120,
                 now,
@@ -2775,6 +2868,7 @@ mod tests {
                 conn_rtt_ms: Some(390.0),
                 loss_rate: 0.025,
                 black_holes: 0,
+                tx_stall_ms: 0.0,
                 busy_streams: 2,
                 ramp_secs: 120,
                 now,
@@ -2800,6 +2894,19 @@ mod tests {
         let now = Instant::now();
         let v4 = mk_snap(235.0, 20.0, 160.0, 1.0, 1.0, 1, 1, 0, Some(now));
         let v6 = mk_snap(325.0, 0.0, 70.0, 1.0, 1.0, 0, 0, 0, Some(now));
+        let dec = decide_dual_path(&v4, &v6, now);
+        assert_eq!(dec.chosen, PathKind::V4);
+        assert!(!dec.used_explore);
+    }
+
+    #[test]
+    fn striped_busy_slow_lane_does_not_steal_interactive_streams_from_fast_lane() {
+        let now = Instant::now();
+        // Both lanes saturated by a single `--stripe` download: v4 owns the primary stream
+        // (open=1, busy=1), while v6 carries 91 Mbps via secondary uni-stream (open=0, busy=0).
+        // New interactive 4KB streams must stay on low-RTT v4 instead of being hijacked onto v6.
+        let v4 = mk_snap(150.0, 95.0, 100.0, 1.0, 1.0, 1, 1, 0, Some(now));
+        let v6 = mk_snap(250.0, 91.0, 100.0, 1.0, 1.0, 0, 0, 0, Some(now));
         let dec = decide_dual_path(&v4, &v6, now);
         assert_eq!(dec.chosen, PathKind::V4);
         assert!(!dec.used_explore);
@@ -2873,6 +2980,7 @@ mod tests {
             conn_rtt_ms: Some(420.0),
             loss_rate: 0.08,
             black_holes: 0,
+            tx_stall_ms: 0.0,
             busy_streams: 2,
             ramp_secs: 120,
             now,
@@ -2896,6 +3004,7 @@ mod tests {
                 conn_rtt_ms: Some(215.0),
                 loss_rate: 0.0,
                 black_holes: 0,
+                tx_stall_ms: 0.0,
                 busy_streams: 3,
                 ramp_secs: 120,
                 now,
@@ -2923,6 +3032,7 @@ mod tests {
                 conn_rtt_ms: Some(180.0),
                 loss_rate: 0.0,
                 black_holes: 0,
+                tx_stall_ms: 0.0,
                 busy_streams: 0,
                 ramp_secs: 120,
                 now,
@@ -2963,6 +3073,7 @@ mod tests {
                 conn_rtt_ms: Some(325.0),
                 loss_rate: 0.0,
                 black_holes: 0,
+                tx_stall_ms: 0.0,
                 busy_streams: 0,
                 ramp_secs: 120,
                 now,
@@ -2984,6 +3095,7 @@ mod tests {
                 conn_rtt_ms: Some(325.0),
                 loss_rate: 0.0,
                 black_holes: 0,
+                tx_stall_ms: 0.0,
                 busy_streams: 0,
                 ramp_secs: 120,
                 now,
@@ -3013,6 +3125,7 @@ mod tests {
                 conn_rtt_ms: Some(282.0),
                 loss_rate: 0.0,
                 black_holes: 0,
+                tx_stall_ms: 0.0,
                 busy_streams: 0,
                 ramp_secs: 120,
                 now,
@@ -3024,6 +3137,7 @@ mod tests {
                 conn_rtt_ms: Some(325.0),
                 loss_rate: 0.0,
                 black_holes: 0,
+                tx_stall_ms: 0.0,
                 busy_streams: 0,
                 ramp_secs: 120,
                 now,
@@ -3052,6 +3166,7 @@ mod tests {
                 conn_rtt_ms: Some(282.0),
                 loss_rate: 0.0,
                 black_holes: 0,
+                tx_stall_ms: 0.0,
                 busy_streams: 0,
                 ramp_secs: 120,
                 now,
@@ -3063,6 +3178,7 @@ mod tests {
                 conn_rtt_ms: Some(325.0),
                 loss_rate: 0.0,
                 black_holes: 0,
+                tx_stall_ms: 0.0,
                 busy_streams: 0,
                 ramp_secs: 120,
                 now,
@@ -3093,6 +3209,7 @@ mod tests {
                 conn_rtt_ms: Some(666.0),
                 loss_rate: 0.01,
                 black_holes: 0,
+                tx_stall_ms: 0.0,
                 busy_streams: 1,
                 ramp_secs: 120,
                 now,
@@ -3104,6 +3221,7 @@ mod tests {
                 conn_rtt_ms: Some(450.0),
                 loss_rate: 0.0,
                 black_holes: 0,
+                tx_stall_ms: 0.0,
                 busy_streams: 1,
                 ramp_secs: 120,
                 now,
@@ -3186,6 +3304,7 @@ mod tests {
                 conn_rtt_ms: Some(450.0),
                 loss_rate: 0.0,
                 black_holes: 0,
+                tx_stall_ms: 0.0,
                 busy_streams: 0,
                 ramp_secs: 120,
                 now,
@@ -3206,6 +3325,7 @@ mod tests {
             conn_rtt_ms: Some(900.0),
             loss_rate: 0.0,
             black_holes: 0,
+            tx_stall_ms: 0.0,
             busy_streams: 0,
             ramp_secs: 120,
             now: start + Duration::from_secs(5),
@@ -3231,6 +3351,7 @@ mod tests {
                 conn_rtt_ms: Some(520.0),
                 loss_rate: 0.0,
                 black_holes: 0,
+                tx_stall_ms: 0.0,
                 busy_streams: 1,
                 ramp_secs: 120,
                 now,
@@ -3254,6 +3375,84 @@ mod tests {
             m.prune_recent_opens(start + Duration::from_millis(10_700)),
             0,
             "already-closed short probes must not leave ghost recent_opens load"
+        );
+    }
+
+    #[test]
+    fn suspect_blackholing_lane_is_soft_quarantined_even_against_saturated_peer() {
+        let now = Instant::now();
+        // v4 is low-RTT and appears idle (rx=0, health=0.5 after 1 HB miss or TX stall),
+        // while v6 is healthy and 95% saturated. New streams must soft-quarantine v4 and
+        // route to healthy v6 instead of blackholing until 3-miss teardown.
+        let mut v4_suspect = mk_snap(150.0, 0.0, 100.0, 0.50, 1.0, 0, 0, 0, Some(now));
+        v4_suspect.suspect = true;
+        let v6_busy = mk_snap(250.0, 95.0, 100.0, 1.0, 1.0, 2, 2, 0, Some(now));
+        let dec = decide_dual_path(&v4_suspect, &v6_busy, now);
+        assert_eq!(
+            dec.chosen,
+            PathKind::V6,
+            "suspect lane must never steal new streams from a healthy peer"
+        );
+
+        // If ALL lanes are suspect, gracefully fall back to scoring all lanes
+        let mut v6_also_suspect = v6_busy.clone();
+        v6_also_suspect.suspect = true;
+        let fallback = decide_best_lanes(&[v4_suspect, v6_also_suspect], now);
+        assert!(fallback.is_some());
+    }
+
+    #[test]
+    fn striped_secondary_flat_bbr_does_not_hallucinate_headroom_over_fast_primary() {
+        let start = Instant::now();
+        let mut m4 = PathMetrics::new_with_bw(150, 1.0, 95.0, start);
+        let mut m6 = PathMetrics::new_with_bw(250, 1.0, 95.0, start);
+
+        // Simulate 15s of dual-lane `--stripe` saturation under smooth BBR:
+        // v4 (150ms) has busy_streams=1 and +20ms queue (13.3% inflation);
+        // v6 (250ms) has busy_streams=0 (secondary uni-stream) and +20ms queue (8% inflation).
+        for tick in 1..=30 {
+            let now = start + Duration::from_millis(tick * 500);
+            m4.update_telemetry(&TelemetrySample {
+                dt_secs: 0.5,
+                inst_rx_mbps: 94.0,
+                inst_tx_mbps: 0.2,
+                conn_rtt_ms: Some(170.0),
+                loss_rate: 0.0,
+                black_holes: 0,
+                tx_stall_ms: 0.0,
+                busy_streams: 1,
+                ramp_secs: 120,
+                now,
+            });
+            m6.update_telemetry(&TelemetrySample {
+                dt_secs: 0.5,
+                inst_rx_mbps: 92.0,
+                inst_tx_mbps: 0.2,
+                conn_rtt_ms: Some(270.0),
+                loss_rate: 0.0,
+                black_holes: 0,
+                tx_stall_ms: 0.0,
+                busy_streams: 0,
+                ramp_secs: 120,
+                now,
+            });
+        }
+
+        assert!(
+            m6.est_bw_mbps <= 115.0,
+            "smooth flat-RTT v6 est_bw must stay bounded near proven 92M delivery (got {:.1}M)",
+            m6.est_bw_mbps
+        );
+        let now = start + Duration::from_secs(15);
+        let s4 = mk_snap(m4.rtt_ms, m4.rx_mbps, m4.est_bw_mbps, m4.health, 1.0, 1, 1, 0, Some(now));
+        let s6 = mk_snap(m6.rtt_ms, m6.rx_mbps, m6.est_bw_mbps, m6.health, 1.0, 0, 0, 0, Some(now));
+        let dec = decide_dual_path(&s4, &s6, now);
+        assert_eq!(
+            dec.chosen,
+            PathKind::V4,
+            "low-RTT v4 must keep interactive/SSE flows when both lanes are equally saturated (v4_est={:.1}M v6_est={:.1}M)",
+            m4.est_bw_mbps,
+            m6.est_bw_mbps
         );
     }
 }
