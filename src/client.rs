@@ -71,8 +71,8 @@ impl PathKind {
 }
 
 const HB_INTERVAL_OK: Duration = Duration::from_secs(3);
-const HB_INTERVAL_MISS: Duration = Duration::from_secs(1);
-const HB_TIMEOUT: Duration = Duration::from_secs(4);
+const HB_INTERVAL_MISS: Duration = Duration::from_millis(500);
+const HB_TIMEOUT: Duration = Duration::from_millis(2500);
 const HB_MAX_MISSES: u32 = 3;
 
 const IPV4_PROBATION_PINGS: u32 = 4;
@@ -121,6 +121,7 @@ struct PathMetrics {
     health: f64,
     ramp_progress: f64,
     hb_misses: u32,
+    tx_stall_ms: f64,
     last_measured_at: Option<Instant>,
     last_explore_at: Option<Instant>,
     connected_at: Instant,
@@ -152,6 +153,7 @@ struct TelemetrySample {
     conn_rtt_ms: Option<f64>,
     loss_rate: f64,
     black_holes: u64,
+    tx_stall_ms: f64,
     busy_streams: usize,
     ramp_secs: u64,
     now: Instant,
@@ -180,6 +182,7 @@ impl PathMetrics {
             health: 1.0,
             ramp_progress: initial_ramp.clamp(RAMP_INITIAL_RECOVERY, 1.0),
             hb_misses: 0,
+            tx_stall_ms: 0.0,
             last_measured_at: None,
             last_explore_at: None,
             connected_at: now,
@@ -222,6 +225,7 @@ impl PathMetrics {
             self.base_rtt_ms = 0.65 * self.base_rtt_ms + 0.35 * sample;
         }
         self.hb_misses = 0;
+        self.tx_stall_ms = 0.0;
 
         if let Some(ps) = peer_stats {
             let reported = ps.loss_rate.clamp(0.0, 1.0);
@@ -257,6 +261,7 @@ impl PathMetrics {
         let alpha = (dt / (dt + 0.6)).clamp(0.20, 0.65);
         self.rx_mbps = (1.0 - alpha) * self.rx_mbps + alpha * s.inst_rx_mbps;
         self.tx_mbps = (1.0 - alpha) * self.tx_mbps + alpha * s.inst_tx_mbps;
+        self.tx_stall_ms = s.tx_stall_ms;
         let load_mbps = self.rx_mbps.max(self.tx_mbps);
         let inst_load_mbps = s.inst_rx_mbps.max(s.inst_tx_mbps);
 
@@ -481,6 +486,8 @@ impl ActivePath {
     fn snapshot(&self, now: Instant) -> PathSnapshot {
         let mut m = self.metrics.lock().unwrap();
         let recent_opens = m.prune_recent_opens(now);
+        let stall_thresh_ms = (m.base_rtt_ms * 3.5).clamp(1500.0, 2500.0);
+        let suspect = m.hb_misses > 0 || m.tx_stall_ms >= stall_thresh_ms;
         PathSnapshot {
             rtt_ms: m.rtt_ms,
             jitter_ms: m.jitter_ms,
@@ -490,6 +497,7 @@ impl ActivePath {
             loss_rate: m.peer_dl_loss,
             health: m.health,
             ramp_progress: m.ramp_progress,
+            suspect,
             open_streams: self.open_streams.load(Ordering::Relaxed),
             busy_streams: self.busy_streams.load(Ordering::Relaxed),
             recent_opens,
@@ -509,6 +517,7 @@ struct PathSnapshot {
     loss_rate: f64,
     health: f64,
     ramp_progress: f64,
+    suspect: bool,
     open_streams: usize,
     busy_streams: usize,
     recent_opens: usize,
@@ -633,11 +642,23 @@ fn decide_best_lanes(
         return Some((0, None, false));
     }
 
-    let mut allowed: Vec<usize> = (0..n)
+    // Soft-quarantine suspect lanes (heartbeat miss or active TX ACK stall >= 1.5..2.5s)
+    // whenever at least one healthy lane is online so new TCP streams avoid a blackholing
+    // lane within ~1.5s instead of waiting for full 3-miss teardown.
+    let healthy: Vec<usize> = (0..n).filter(|&i| !candidates[i].suspect).collect();
+    let pool = if !healthy.is_empty() {
+        healthy
+    } else {
+        (0..n).collect()
+    };
+
+    let mut allowed: Vec<usize> = pool
+        .iter()
+        .copied()
         .filter(|&i| candidates[i].is_under_ramp_cap())
         .collect();
     if allowed.is_empty() {
-        allowed = (0..n).collect();
+        allowed = pool;
     }
 
     let score_for = |i: usize| -> (f64, bool) {
@@ -1235,6 +1256,7 @@ async fn monitor_heartbeat(
     mut hb: HeartbeatClient,
     desc: String,
     metrics: Option<Arc<StdMutex<PathMetrics>>>,
+    stall_notify: Option<Arc<Notify>>,
 ) {
     let mut consecutive_misses = 0u32;
 
@@ -1244,12 +1266,21 @@ async fn monitor_heartbeat(
         } else {
             HB_INTERVAL_MISS
         };
+        let stall_fut = async {
+            match &stall_notify {
+                Some(n) => n.notified().await,
+                None => std::future::pending::<()>().await,
+            }
+        };
         tokio::select! {
             _ = conn.closed() => {
                 eprintln!("WARN QUIC connection {} closed by transport", desc);
                 break;
             }
             _ = tokio::time::sleep(wait) => {}
+            _ = stall_fut, if consecutive_misses == 0 => {
+                eprintln!("WARN TX ACK stall detected on {}; triggering immediate heartbeat check", desc);
+            }
         }
 
         tokio::select! {
@@ -1291,9 +1322,16 @@ async fn monitor_heartbeat(
     }
 }
 
-async fn run_path_telemetry(path: Arc<ActivePath>, ramp_secs: u64) {
+async fn run_path_telemetry(
+    path: Arc<ActivePath>,
+    ramp_secs: u64,
+    stall_notify: Arc<Notify>,
+) {
     let mut prev_stats = path.conn.stats();
+    let mut prev_acked_bytes = prev_stats.path.acked_bytes;
     let mut prev_tick = Instant::now();
+    let mut last_ack_progress = prev_tick;
+    let mut stall_notified = false;
 
     loop {
         tokio::select! {
@@ -1306,6 +1344,16 @@ async fn run_path_telemetry(path: Arc<ActivePath>, ramp_secs: u64) {
         prev_tick = now;
 
         let stats = path.conn.stats();
+        if stats.path.acked_bytes > prev_acked_bytes || stats.path.bytes_in_flight == 0 {
+            prev_acked_bytes = stats.path.acked_bytes;
+            last_ack_progress = now;
+            stall_notified = false;
+        }
+        let tx_stall_ms = if stats.path.bytes_in_flight > 0 {
+            now.duration_since(last_ack_progress).as_secs_f64() * 1000.0
+        } else {
+            0.0
+        };
         let d_rx = stats.udp_rx.bytes.saturating_sub(prev_stats.udp_rx.bytes);
         let d_tx = stats.udp_tx.bytes.saturating_sub(prev_stats.udp_tx.bytes);
         let d_sent = stats
@@ -1343,11 +1391,20 @@ async fn run_path_telemetry(path: Arc<ActivePath>, ramp_secs: u64) {
             conn_rtt_ms,
             loss_rate,
             black_holes: d_bh,
+            tx_stall_ms,
             busy_streams: busy,
             ramp_secs,
             now,
         };
-        path.metrics.lock().unwrap().update_telemetry(&sample);
+        let stall_thresh_ms = {
+            let mut m = path.metrics.lock().unwrap();
+            m.update_telemetry(&sample);
+            (m.base_rtt_ms * 3.5).clamp(1500.0, 2500.0)
+        };
+        if tx_stall_ms >= stall_thresh_ms && !stall_notified {
+            stall_notified = true;
+            stall_notify.notify_one();
+        }
     }
 }
 
@@ -1918,7 +1975,12 @@ async fn supervise_dual_path(
         nft.sync_with_state(&state).await;
 
         let connected_at = Instant::now();
-        let telem_task = tokio::spawn(run_path_telemetry(active_path.clone(), ramp_secs));
+        let stall_notify = Arc::new(Notify::new());
+        let telem_task = tokio::spawn(run_path_telemetry(
+            active_path.clone(),
+            ramp_secs,
+            stall_notify.clone(),
+        ));
 
         let mut rotated_to_direct = false;
         if let Some(handle) = asym_handle {
@@ -1949,6 +2011,7 @@ async fn supervise_dual_path(
                     sess.hb,
                     desc,
                     Some(active_path.metrics.clone()),
+                    Some(stall_notify.clone()),
                 ) => {}
                 direct_sess = &mut direct_fut => {
                     eprintln!(
@@ -1981,6 +2044,7 @@ async fn supervise_dual_path(
                 sess.hb,
                 desc,
                 Some(active_path.metrics.clone()),
+                Some(stall_notify.clone()),
             )
             .await;
             telem_task.abort();
@@ -2394,6 +2458,7 @@ async fn manage_tunnels_failover(
                 cur_sess.hb,
                 desc.clone(),
                 None,
+                None,
             ));
 
             if is_primary {
@@ -2739,6 +2804,7 @@ mod tests {
             loss_rate: 0.0,
             health,
             ramp_progress: ramp,
+            suspect: false,
             open_streams: open,
             busy_streams: busy,
             recent_opens: recent,
@@ -2779,6 +2845,7 @@ mod tests {
                 conn_rtt_ms: Some(238.0),
                 loss_rate: 0.0,
                 black_holes: 0,
+                tx_stall_ms: 0.0,
                 busy_streams: 2,
                 ramp_secs: 120,
                 now,
@@ -2790,6 +2857,7 @@ mod tests {
                 conn_rtt_ms: Some(390.0),
                 loss_rate: 0.025,
                 black_holes: 0,
+                tx_stall_ms: 0.0,
                 busy_streams: 2,
                 ramp_secs: 120,
                 now,
@@ -2901,6 +2969,7 @@ mod tests {
             conn_rtt_ms: Some(420.0),
             loss_rate: 0.08,
             black_holes: 0,
+            tx_stall_ms: 0.0,
             busy_streams: 2,
             ramp_secs: 120,
             now,
@@ -2924,6 +2993,7 @@ mod tests {
                 conn_rtt_ms: Some(215.0),
                 loss_rate: 0.0,
                 black_holes: 0,
+                tx_stall_ms: 0.0,
                 busy_streams: 3,
                 ramp_secs: 120,
                 now,
@@ -2951,6 +3021,7 @@ mod tests {
                 conn_rtt_ms: Some(180.0),
                 loss_rate: 0.0,
                 black_holes: 0,
+                tx_stall_ms: 0.0,
                 busy_streams: 0,
                 ramp_secs: 120,
                 now,
@@ -2991,6 +3062,7 @@ mod tests {
                 conn_rtt_ms: Some(325.0),
                 loss_rate: 0.0,
                 black_holes: 0,
+                tx_stall_ms: 0.0,
                 busy_streams: 0,
                 ramp_secs: 120,
                 now,
@@ -3012,6 +3084,7 @@ mod tests {
                 conn_rtt_ms: Some(325.0),
                 loss_rate: 0.0,
                 black_holes: 0,
+                tx_stall_ms: 0.0,
                 busy_streams: 0,
                 ramp_secs: 120,
                 now,
@@ -3041,6 +3114,7 @@ mod tests {
                 conn_rtt_ms: Some(282.0),
                 loss_rate: 0.0,
                 black_holes: 0,
+                tx_stall_ms: 0.0,
                 busy_streams: 0,
                 ramp_secs: 120,
                 now,
@@ -3052,6 +3126,7 @@ mod tests {
                 conn_rtt_ms: Some(325.0),
                 loss_rate: 0.0,
                 black_holes: 0,
+                tx_stall_ms: 0.0,
                 busy_streams: 0,
                 ramp_secs: 120,
                 now,
@@ -3080,6 +3155,7 @@ mod tests {
                 conn_rtt_ms: Some(282.0),
                 loss_rate: 0.0,
                 black_holes: 0,
+                tx_stall_ms: 0.0,
                 busy_streams: 0,
                 ramp_secs: 120,
                 now,
@@ -3091,6 +3167,7 @@ mod tests {
                 conn_rtt_ms: Some(325.0),
                 loss_rate: 0.0,
                 black_holes: 0,
+                tx_stall_ms: 0.0,
                 busy_streams: 0,
                 ramp_secs: 120,
                 now,
@@ -3121,6 +3198,7 @@ mod tests {
                 conn_rtt_ms: Some(666.0),
                 loss_rate: 0.01,
                 black_holes: 0,
+                tx_stall_ms: 0.0,
                 busy_streams: 1,
                 ramp_secs: 120,
                 now,
@@ -3132,6 +3210,7 @@ mod tests {
                 conn_rtt_ms: Some(450.0),
                 loss_rate: 0.0,
                 black_holes: 0,
+                tx_stall_ms: 0.0,
                 busy_streams: 1,
                 ramp_secs: 120,
                 now,
@@ -3214,6 +3293,7 @@ mod tests {
                 conn_rtt_ms: Some(450.0),
                 loss_rate: 0.0,
                 black_holes: 0,
+                tx_stall_ms: 0.0,
                 busy_streams: 0,
                 ramp_secs: 120,
                 now,
@@ -3234,6 +3314,7 @@ mod tests {
             conn_rtt_ms: Some(900.0),
             loss_rate: 0.0,
             black_holes: 0,
+            tx_stall_ms: 0.0,
             busy_streams: 0,
             ramp_secs: 120,
             now: start + Duration::from_secs(5),
@@ -3259,6 +3340,7 @@ mod tests {
                 conn_rtt_ms: Some(520.0),
                 loss_rate: 0.0,
                 black_holes: 0,
+                tx_stall_ms: 0.0,
                 busy_streams: 1,
                 ramp_secs: 120,
                 now,
@@ -3283,5 +3365,28 @@ mod tests {
             0,
             "already-closed short probes must not leave ghost recent_opens load"
         );
+    }
+
+    #[test]
+    fn suspect_blackholing_lane_is_soft_quarantined_even_against_saturated_peer() {
+        let now = Instant::now();
+        // v4 is low-RTT and appears idle (rx=0, health=0.5 after 1 HB miss or TX stall),
+        // while v6 is healthy and 95% saturated. New streams must soft-quarantine v4 and
+        // route to healthy v6 instead of blackholing until 3-miss teardown.
+        let mut v4_suspect = mk_snap(150.0, 0.0, 100.0, 0.50, 1.0, 0, 0, 0, Some(now));
+        v4_suspect.suspect = true;
+        let v6_busy = mk_snap(250.0, 95.0, 100.0, 1.0, 1.0, 2, 2, 0, Some(now));
+        let dec = decide_dual_path(&v4_suspect, &v6_busy, now);
+        assert_eq!(
+            dec.chosen,
+            PathKind::V6,
+            "suspect lane must never steal new streams from a healthy peer"
+        );
+
+        // If ALL lanes are suspect, gracefully fall back to scoring all lanes
+        let mut v6_also_suspect = v6_busy.clone();
+        v6_also_suspect.suspect = true;
+        let fallback = decide_best_lanes(&[v4_suspect, v6_also_suspect], now);
+        assert!(fallback.is_some());
     }
 }
