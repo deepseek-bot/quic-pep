@@ -1071,9 +1071,9 @@
 +const CWND_GAIN: u64 = 512; // 2.0 * 256
 +const DRAIN_GAIN: u64 = 192; // 0.75 * 256
 +const FAST_UP_GAIN: u64 = 384; // 1.50 * 256
-+// 8-RTT softened ProbeBw cycle [1.156, 0.844, 1.0 x 6]: exact 1.00x average gain over
-+// 8 RTTs; limits 1.5-RTT ProbeUP excess to ~0.23 BDP (zero 0.25-BDP drops, low jitter).
-+const PACING_GAIN: [u64; 8] = [296, 216, 256, 256, 256, 256, 256, 256];
++// 8-RTT ProbeBw cycle [1.25, 0.75, 1.0 x 6]: exact 1.00x average gain over 8 RTTs,
++// preserving full 1.25x bandwidth discovery on jittery Linux timers with 75% flat Cruise.
++const PACING_GAIN: [u64; 8] = [320, 192, 256, 256, 256, 256, 256, 256];
 +
 +const K_ROUND_TRIPS_WITHOUT_GROWTH_BEFORE_EXITING_STARTUP: u8 = 3;
 +const K_MAX_INITIAL_CONGESTION_WINDOW: u64 = 200;
@@ -1283,7 +1283,7 @@
 +                || self.last_rtt <= self.min_rtt.saturating_add(flat_guard);
 +            if queue_flat
 +                && self.probe_up_rounds < 8
-+                && cur_bw >= self.probe_up_bw.saturating_mul(108) / 100
++                && cur_bw >= self.probe_up_bw.saturating_mul(110) / 100
 +            {
 +                self.probe_up_bw = cur_bw;
 +                self.probe_up_rounds += 1;
