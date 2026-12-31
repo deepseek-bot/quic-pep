@@ -679,10 +679,30 @@
          (self.unacked_len + self.front_trimmed) as u64
 --- a/src/connection/streams/state.rs
 +++ b/src/connection/streams/state.rs
-@@ -409,6 +409,19 @@
-         })
-     }
+@@ -141,6 +141,9 @@
+     ///
+     /// A new frame is only queued once the peer has raised the limit.
+     pub(super) data_blocked_limit: Option<u64>,
++    /// Set once any stream opts into positive priority (`priority > 0`), activating
++    /// priority-reserved `send_window` headroom for control/interactive streams.
++    pub(super) has_high_priority_send: bool,
+ }
  
+ impl StreamsState {
+@@ -186,6 +189,7 @@
+             initial_max_stream_data_bidi_remote: 0u32.into(),
+             receive_window_shrink_debt: 0,
+             data_blocked_limit: None,
++            has_high_priority_send: false,
+         };
+ 
+         for dir in Dir::iter() {
+@@ -407,6 +411,19 @@
+                 .and_then(|s| s.as_ref())
+                 .is_some_and(|s| !s.is_reset())
+         })
++    }
++
 +    /// Total unsent stream bytes queued across all pending non-reset send streams
 +    pub(crate) fn total_unsent_bytes(&self) -> u64 {
 +        let mut total = 0u64;
@@ -694,12 +714,10 @@
 +            }
 +        }
 +        total
-+    }
-+
+     }
+ 
      /// Whether MAX_STREAM_DATA frames could be sent for stream `id`
-     pub(crate) fn can_send_flow_control(&self, id: StreamId) -> bool {
-         self.recv
-@@ -809,7 +822,12 @@
+@@ -809,7 +826,12 @@
              })?;
          }
  
@@ -713,17 +731,17 @@
          let max_send_data = self.max_send_data(id);
          if let Some(ss) = self
              .send
-@@ -838,6 +856,19 @@
+@@ -838,6 +860,19 @@
          Ok(())
      }
  
-+    /// Reserve 12.5% (256 KiB..1 MiB) of `send_window` (when `send_window >= 512 KiB`)
-+    /// exclusively for high-priority (`priority > 0`: control/interactive) streams so
-+    /// saturated bulk streams (`priority <= 0`) can never starve heartbeats or interactive
-+    /// RPCs on connection-level `send_window` / `MAX_DATA` flow control.
++    /// Reserve 12.5% (256 KiB..1 MiB) of `send_window` exclusively for high-priority
++    /// (`priority > 0`: control/interactive) streams once priority scheduling is active
++    /// and `send_window >= 2 MiB`, so saturated bulk streams (`priority <= 0`) can never
++    /// starve heartbeats or interactive RPCs on connection-level flow control.
 +    #[inline]
 +    fn bulk_priority_reserve(&self) -> u64 {
-+        if self.send_window >= 512 * 1024 {
++        if self.has_high_priority_send && self.send_window >= 2 * 1024 * 1024 {
 +            (self.send_window / 8).clamp(256 * 1024, 1024 * 1024)
 +        } else {
 +            0
@@ -733,25 +751,35 @@
      /// Returns the maximum amount of data this is allowed to be written on the connection
      pub(crate) fn write_limit(&self) -> u64 {
          (self.max_data - self.data_sent)
-@@ -845,6 +876,17 @@
+@@ -845,6 +880,27 @@
              .min(self.send_window.saturating_sub(self.buffered_data))
      }
  
 +    /// Returns the connection-level write budget available to a stream with `priority`.
 +    #[inline]
 +    pub(crate) fn write_limit_for_priority(&self, priority: i32) -> u64 {
-+        let base = self.write_limit();
-+        if priority > 0 {
-+            base
++        let reserve = if priority > 0 {
++            0
 +        } else {
-+            base.saturating_sub(self.bulk_priority_reserve())
-+        }
++            self.bulk_priority_reserve()
++        };
++        let send_budget = self
++            .send_window
++            .saturating_sub(reserve)
++            .saturating_sub(self.buffered_data);
++        let peer_rem = self.max_data - self.data_sent;
++        let flow_budget = if reserve > 0 && self.max_data >= reserve.saturating_mul(4) {
++            peer_rem.saturating_sub(reserve)
++        } else {
++            peer_rem
++        };
++        flow_budget.min(send_budget)
 +    }
 +
      /// Yield stream events
      pub(crate) fn poll(&mut self) -> Option<StreamEvent> {
          if let Some(dir) = Dir::iter().find(|&i| mem::replace(&mut self.opened[i as usize], false))
-@@ -852,19 +894,41 @@
+@@ -852,19 +908,41 @@
              return Some(StreamEvent::Opened { dir });
          }
  
@@ -806,7 +834,7 @@
                      return Some(StreamEvent::Writable { id });
                  }
              }
-@@ -1140,6 +1204,62 @@
+@@ -1140,6 +1218,58 @@
      }
  
      #[test]
@@ -834,13 +862,11 @@
 +            .set_priority(100)
 +            .unwrap();
 +
-+        // Bulk1 writes until hitting the bulk ceiling (send_win - 256 KiB)
 +        let big = vec![1u8; send_win as usize];
 +        let n1 = SendStream { id: bulk1, state: &mut server, pending: &mut pending, conn_state: &state }
 +            .write(&big)
 +            .unwrap();
 +        assert_eq!(n1 as u64, send_win - 256 * 1024);
-+        // Further bulk writes block while control stream STILL writes immediately!
 +        assert_eq!(
 +            SendStream { id: bulk1, state: &mut server, pending: &mut pending, conn_state: &state }.write(&[1; 64]),
 +            Err(WriteError::Blocked)
@@ -854,10 +880,8 @@
 +            .unwrap();
 +        assert_eq!(n_ctrl, 1024);
 +
-+        // Bulk streams remain parked while buffered_data is inside the reserved headroom
 +        assert!(server.poll().is_none());
 +
-+        // Once bulk1 frees data past the reserve, bulk1 wakes BEFORE bulk2 (FIFO, not LIFO!)
 +        let send_b1 = server.send.get_mut(&bulk1).unwrap().as_mut().unwrap();
 +        let _ = send_b1.pending.poll_transmit(n1);
 +        server.received_ack_of(frame::StreamMeta { id: bulk1, offsets: 0..n1 as u64, fin: false });
@@ -888,6 +912,16 @@
  
          let stream = self
              .state
+@@ -366,6 +371,9 @@
+             .ok_or(ClosedStream { _private: () })?;
+ 
+         stream.priority = priority;
++        if priority > 0 {
++            self.state.has_high_priority_send = true;
++        }
+         Ok(())
+     }
+ 
 --- a/src/congestion/bbr/min_max.rs
 +++ b/src/congestion/bbr/min_max.rs
 @@ -35,6 +35,13 @@
