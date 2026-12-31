@@ -2,8 +2,9 @@ use crate::asym::AsymServerSocket;
 use crate::obfs::wrap_udp_socket;
 use crate::proto::{
     build_transport_config, crypto_provider, ct_eq, encode_pong_stats, load_psk, parse_v6_prefix,
-    read_relay_header_ext, relay_bidi, v6_in_prefix, RelayTarget, ALPN_H3, CTRL_AUTH_OK,
-    CTRL_MAGIC, CTRL_PING, CTRL_PONG, PING_FLAG_WANT_STATS, PRIO_CTRL, PRIO_INTERACTIVE, PSK_LEN,
+    read_relay_header_ext, relay_bidi_server_paced, v6_in_prefix, RelayTarget, ALPN_H3,
+    CTRL_AUTH_OK, CTRL_MAGIC, CTRL_PING, CTRL_PONG, PING_FLAG_WANT_STATS, PRIO_CTRL,
+    PRIO_INTERACTIVE, PSK_LEN,
 };
 use crate::sock::{bind_udp_socket, connect_tcp_v4, connect_tcp_v6_transparent};
 use crate::stripe::{
@@ -340,7 +341,7 @@ async fn handle_relay_stream(
             } else {
                 // 0-RTT pipelining: begin bidirectional relay immediately; any pipelined
                 // client bytes buffered after the header are forwarded right away.
-                relay_bidi(tcp, send, recv).await;
+                relay_bidi_server_paced(tcp, send, recv, conn).await;
             }
             Ok(())
         }

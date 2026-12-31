@@ -284,12 +284,59 @@ pub async fn read_relay_header_ext<R: AsyncRead + Unpin>(
     }
 }
 
-pub async fn relay_bidi(
+/// Server-side single-lane bidirectional relay with JIT unsent-buffer pacing on bulk streams.
+pub async fn relay_bidi_server_paced(
     tcp: tokio::net::TcpStream,
     q_send: quinn::SendStream,
     q_recv: quinn::RecvStream,
+    conn: quinn::Connection,
 ) {
-    relay_bidi_tracked(tcp, q_send, q_recv, None, None).await;
+    relay_bidi_inner(tcp, q_send, q_recv, None, None, Some(conn)).await;
+}
+
+/// Compute server-side single-lane JIT unsent-buffer cap (`~55ms` of wire bytes + cwnd slack,
+/// bounded to `256 KiB..2 MiB`). Mirrors `stripe.rs` so single-lane bulk downloads never stuff
+/// 16 MiB of unsent backlog into Quinn's connection `SendBuffer`.
+pub fn single_lane_unsent_cap_bytes(
+    bbr_bw_bytes_per_sec: u64,
+    cwnd: u64,
+    bytes_in_flight: u64,
+    rtt: Duration,
+) -> u64 {
+    let rate_bps = if bbr_bw_bytes_per_sec >= 250_000 {
+        bbr_bw_bytes_per_sec as f64
+    } else {
+        let rtt_s = rtt.as_secs_f64().clamp(0.01, 2.0);
+        (cwnd as f64 / rtt_s).max(250_000.0)
+    };
+    let rate_cap = (rate_bps * 0.055) as u64;
+    let cwnd_slack = cwnd.saturating_sub(bytes_in_flight).min(1024 * 1024);
+    rate_cap
+        .max(256 * 1024)
+        .max(cwnd_slack)
+        .min(2 * 1024 * 1024)
+}
+
+async fn wait_for_single_lane_headroom(conn: &quinn::Connection, q_send: &mut quinn::SendStream) {
+    loop {
+        if conn.close_reason().is_some() {
+            break;
+        }
+        let ps = conn.stats().path;
+        let cap = single_lane_unsent_cap_bytes(
+            ps.bbr_bw_bytes_per_sec,
+            ps.cwnd,
+            ps.bytes_in_flight,
+            ps.rtt,
+        );
+        if ps.unsent_stream_bytes < cap {
+            break;
+        }
+        tokio::select! {
+            _ = tokio::time::sleep(Duration::from_millis(2)) => {}
+            _ = q_send.stopped() => break,
+        }
+    }
 }
 
 /// Zero-overhead bidirectional relay.
@@ -300,10 +347,21 @@ pub async fn relay_bidi(
 /// so bulk uploads backpressure local TCP instead of bloating WAN queues.
 pub async fn relay_bidi_tracked(
     tcp: tokio::net::TcpStream,
+    q_send: quinn::SendStream,
+    q_recv: quinn::RecvStream,
+    stream_bytes: Option<Arc<AtomicUsize>>,
+    uplink: Option<Arc<crate::uplink::UplinkLimiter>>,
+) {
+    relay_bidi_inner(tcp, q_send, q_recv, stream_bytes, uplink, None).await;
+}
+
+async fn relay_bidi_inner(
+    tcp: tokio::net::TcpStream,
     mut q_send: quinn::SendStream,
     mut q_recv: quinn::RecvStream,
     stream_bytes: Option<Arc<AtomicUsize>>,
     uplink: Option<Arc<crate::uplink::UplinkLimiter>>,
+    pacing_conn: Option<quinn::Connection>,
 ) {
     let (mut tcp_r, mut tcp_w) = tcp.into_split();
     let tx_bytes = stream_bytes.clone();
@@ -336,6 +394,10 @@ pub async fn relay_bidi_tracked(
                                     }
                                 } else {
                                     lim.record_interactive(len);
+                                }
+                            } else if demoted {
+                                if let Some(conn) = &pacing_conn {
+                                    wait_for_single_lane_headroom(conn, &mut q_send).await;
                                 }
                             }
                             if q_send.write_chunk(chunk).await.is_err() {
@@ -493,5 +555,35 @@ mod tests {
         let c_dec = decode_pong_stats_payload(&clamped[9..13].try_into().unwrap());
         assert!((c_dec.loss_rate - 1.0).abs() < 1e-6);
         assert_eq!(c_dec.tx_mbps, 0.0);
+    }
+
+    #[test]
+    fn single_lane_unsent_cap_bounds_bulk_backlog_and_scales_with_rate() {
+        // 100 Mbps (12.5 MB/s) steady -> ~687 KiB (55ms), well below 16 MiB send_window
+        let cap_100m = single_lane_unsent_cap_bytes(
+            12_500_000,
+            3_750_000,
+            3_750_000,
+            Duration::from_millis(300),
+        );
+        assert!(cap_100m >= 650_000 && cap_100m <= 750_000, "got {}", cap_100m);
+
+        // Very low rate floors at 256 KiB so BBR never goes app-limited
+        let cap_low = single_lane_unsent_cap_bytes(
+            500_000,
+            64_000,
+            64_000,
+            Duration::from_millis(100),
+        );
+        assert_eq!(cap_low, 256 * 1024);
+
+        // Gigabit rate clamps cleanly at 2 MiB
+        let cap_1g = single_lane_unsent_cap_bytes(
+            125_000_000,
+            10_000_000,
+            10_000_000,
+            Duration::from_millis(50),
+        );
+        assert_eq!(cap_1g, 2 * 1024 * 1024);
     }
 }

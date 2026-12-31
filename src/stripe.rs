@@ -1995,6 +1995,27 @@ pub async fn relay_bidi_mp_server(
                             break;
                         }
                     } else {
+                        // Single-lane bulk pacing: once past the 256 KiB interactive threshold,
+                        // honor the same JIT unsent-buffer cap (~45ms..2 MiB) used by multi-lane
+                        // striping so single-lane bulk flows never stuff 16 MiB into SendBuffer.
+                        if total_bytes >= STRIPE_ACTIVATE_BYTES {
+                            loop {
+                                if primary_conn.close_reason().is_some()
+                                    || p_tx.is_closed()
+                                    || stream_cancelled.load(Ordering::Relaxed)
+                                {
+                                    stream_aborted = true;
+                                    break;
+                                }
+                                if p_stats.snapshot(&primary_conn).has_unsent_headroom() {
+                                    break;
+                                }
+                                tokio::time::sleep(Duration::from_millis(PACING_SLEEP_MS)).await;
+                            }
+                            if stream_aborted {
+                                break;
+                            }
+                        }
                         if p_tx
                             .send(QueuedFrame::new(frame, p_stats.clone()))
                             .await

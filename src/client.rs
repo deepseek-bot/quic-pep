@@ -525,15 +525,16 @@ fn tx_stall_threshold_ms(base_rtt_ms: f64, jitter_ms: f64) -> f64 {
     (base_rtt_ms * 3.5 + jitter_ms * 4.0).clamp(1500.0, 3000.0)
 }
 
-/// True when the lane carries meaningful user-facing TX flight (`open_streams > 0` or at
-/// least `2 * MTU` in flight). Suppresses false `TX ACK stall` alarms on completely idle
-/// high-loss links where a lone 40-byte heartbeat/PING packet triggers PTO retransmission.
-fn has_meaningful_tx_flight(open_streams: usize, bytes_in_flight: u64, current_mtu: u16) -> bool {
+/// True when the lane carries meaningful user-facing TX flight (`active_streams > 0`
+/// where `active_streams = busy_streams + recent_opens`, or at least `2 * MTU` in flight).
+/// Suppresses false `TX ACK stall` alarms on idle keep-alive sockets (`open_streams > 0`
+/// with 0 active traffic) when a lone heartbeat/PING packet triggers PTO under high loss.
+fn has_meaningful_tx_flight(active_streams: usize, bytes_in_flight: u64, current_mtu: u16) -> bool {
     if bytes_in_flight == 0 {
         return false;
     }
     let min_idle_flight = (current_mtu as u64).saturating_mul(2).max(2400);
-    open_streams > 0 || bytes_in_flight >= min_idle_flight
+    active_streams > 0 || bytes_in_flight >= min_idle_flight
 }
 
 fn next_direct_probe_secs_after_failure(cur_secs: u64, init_secs: u64) -> u64 {
@@ -1405,9 +1406,11 @@ async fn run_path_telemetry(
         prev_tick = now;
 
         let stats = path.conn.stats();
-        let open_streams = path.open_streams.load(Ordering::Relaxed);
+        let busy = path.sample_busy_streams();
+        let recent_opens = path.metrics.lock().unwrap().prune_recent_opens(now);
+        let active_streams = busy.saturating_add(recent_opens);
         let meaningful_flight = has_meaningful_tx_flight(
-            open_streams,
+            active_streams,
             stats.path.bytes_in_flight,
             stats.path.current_mtu,
         );
@@ -1449,7 +1452,6 @@ async fn run_path_telemetry(
         } else {
             None
         };
-        let busy = path.sample_busy_streams();
 
         let sample = TelemetrySample {
             dt_secs: dt,
