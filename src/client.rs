@@ -324,6 +324,11 @@ impl PathMetrics {
         // Fast headroom-aware downlink bandwidth estimator (BBR-style delivery + queueing feedback).
         // Driven strictly by downlink (`rx_mbps`) so pure-upload cellular congestion (or asym-v4
         // IPv6-routed uplink traffic) never overwrites or crushes a path's downlink capacity estimate.
+        // Treat `--stripe`-loaded secondary lanes (`inst_rx_mbps >= 5.0`) symmetrically with
+        // primary-owned busy streams, and cap speculative flat-RTT upward probing at +20% above
+        // proven delivery so smooth low-queue BBR cannot hallucinate phantom headroom on a
+        // saturated high-RTT lane and hijack interactive short flows.
+        let eff_busy = s.busy_streams.max(usize::from(s.inst_rx_mbps >= 5.0));
         if s.inst_rx_mbps >= 2.0 {
             self.last_measured_at = Some(s.now);
             let congested = s.black_holes > 0
@@ -335,7 +340,7 @@ impl PathMetrics {
                 // Immediately lift estimate when path proves higher downlink delivery rate
                 self.est_bw_mbps = (0.35 * self.est_bw_mbps + 0.65 * s.inst_rx_mbps)
                     .min(MAX_BW_EST_MBPS);
-            } else if congested && s.busy_streams >= 1 {
+            } else if congested && eff_busy >= 1 {
                 // Queue buildup or loss under active downlink load -> converge onto true bottleneck capacity
                 let pull = if s.black_holes > 0 || eff_loss > 0.05 {
                     0.30
@@ -345,14 +350,20 @@ impl PathMetrics {
                 self.est_bw_mbps = ((1.0 - pull) * self.est_bw_mbps
                     + pull * self.rx_mbps.max(MIN_BW_EST_MBPS))
                 .max(MIN_BW_EST_MBPS);
-            } else if s.busy_streams >= 1
+            } else if eff_busy >= 1
                 && self.rx_mbps >= self.est_bw_mbps * 0.65
                 && queue_inflation < 0.10
                 && eff_loss < 0.01
             {
-                // Clean downlink delivery approaching estimate with flat RTT -> probe remaining headroom upward
-                let growth = (self.est_bw_mbps * 0.12 + 3.0) * dt;
-                self.est_bw_mbps = (self.est_bw_mbps + growth).min(MAX_BW_EST_MBPS);
+                // Clean downlink delivery approaching estimate with flat RTT -> probe remaining
+                // headroom upward, bounded to +20% (or +10M) above proven delivery rate.
+                let probe_ceiling = (self.rx_mbps * 1.20)
+                    .max(self.rx_mbps + 10.0)
+                    .min(MAX_BW_EST_MBPS);
+                if self.est_bw_mbps < probe_ceiling {
+                    let growth = (self.est_bw_mbps * 0.12 + 3.0) * dt;
+                    self.est_bw_mbps = (self.est_bw_mbps + growth).min(probe_ceiling);
+                }
             } else if s.busy_streams >= 2 && self.rx_mbps < self.est_bw_mbps * 0.80 {
                 // Multiple active downlink streams plateauing below estimate -> gently tighten estimate
                 let decay = 0.10 * dt.min(1.0);
@@ -3388,5 +3399,60 @@ mod tests {
         v6_also_suspect.suspect = true;
         let fallback = decide_best_lanes(&[v4_suspect, v6_also_suspect], now);
         assert!(fallback.is_some());
+    }
+
+    #[test]
+    fn striped_secondary_flat_bbr_does_not_hallucinate_headroom_over_fast_primary() {
+        let start = Instant::now();
+        let mut m4 = PathMetrics::new_with_bw(150, 1.0, 95.0, start);
+        let mut m6 = PathMetrics::new_with_bw(250, 1.0, 95.0, start);
+
+        // Simulate 15s of dual-lane `--stripe` saturation under smooth BBR:
+        // v4 (150ms) has busy_streams=1 and +20ms queue (13.3% inflation);
+        // v6 (250ms) has busy_streams=0 (secondary uni-stream) and +20ms queue (8% inflation).
+        for tick in 1..=30 {
+            let now = start + Duration::from_millis(tick * 500);
+            m4.update_telemetry(&TelemetrySample {
+                dt_secs: 0.5,
+                inst_rx_mbps: 94.0,
+                inst_tx_mbps: 0.2,
+                conn_rtt_ms: Some(170.0),
+                loss_rate: 0.0,
+                black_holes: 0,
+                tx_stall_ms: 0.0,
+                busy_streams: 1,
+                ramp_secs: 120,
+                now,
+            });
+            m6.update_telemetry(&TelemetrySample {
+                dt_secs: 0.5,
+                inst_rx_mbps: 92.0,
+                inst_tx_mbps: 0.2,
+                conn_rtt_ms: Some(270.0),
+                loss_rate: 0.0,
+                black_holes: 0,
+                tx_stall_ms: 0.0,
+                busy_streams: 0,
+                ramp_secs: 120,
+                now,
+            });
+        }
+
+        assert!(
+            m6.est_bw_mbps <= 115.0,
+            "smooth flat-RTT v6 est_bw must stay bounded near proven 92M delivery (got {:.1}M)",
+            m6.est_bw_mbps
+        );
+        let now = start + Duration::from_secs(15);
+        let s4 = mk_snap(m4.rtt_ms, m4.rx_mbps, m4.est_bw_mbps, m4.health, 1.0, 1, 1, 0, Some(now));
+        let s6 = mk_snap(m6.rtt_ms, m6.rx_mbps, m6.est_bw_mbps, m6.health, 1.0, 0, 0, 0, Some(now));
+        let dec = decide_dual_path(&s4, &s6, now);
+        assert_eq!(
+            dec.chosen,
+            PathKind::V4,
+            "low-RTT v4 must keep interactive/SSE flows when both lanes are equally saturated (v4_est={:.1}M v6_est={:.1}M)",
+            m4.est_bw_mbps,
+            m6.est_bw_mbps
+        );
     }
 }
