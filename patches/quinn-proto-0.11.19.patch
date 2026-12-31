@@ -679,10 +679,30 @@
          (self.unacked_len + self.front_trimmed) as u64
 --- a/src/connection/streams/state.rs
 +++ b/src/connection/streams/state.rs
-@@ -409,6 +409,19 @@
-         })
-     }
+@@ -141,6 +141,9 @@
+     ///
+     /// A new frame is only queued once the peer has raised the limit.
+     pub(super) data_blocked_limit: Option<u64>,
++    /// Set once any stream opts into positive priority (`priority > 0`), activating
++    /// priority-reserved `send_window` headroom for control/interactive streams.
++    pub(super) has_high_priority_send: bool,
+ }
  
+ impl StreamsState {
+@@ -186,6 +189,7 @@
+             initial_max_stream_data_bidi_remote: 0u32.into(),
+             receive_window_shrink_debt: 0,
+             data_blocked_limit: None,
++            has_high_priority_send: false,
+         };
+ 
+         for dir in Dir::iter() {
+@@ -407,6 +411,19 @@
+                 .and_then(|s| s.as_ref())
+                 .is_some_and(|s| !s.is_reset())
+         })
++    }
++
 +    /// Total unsent stream bytes queued across all pending non-reset send streams
 +    pub(crate) fn total_unsent_bytes(&self) -> u64 {
 +        let mut total = 0u64;
@@ -694,11 +714,214 @@
 +            }
 +        }
 +        total
+     }
+ 
+     /// Whether MAX_STREAM_DATA frames could be sent for stream `id`
+@@ -809,7 +826,12 @@
+             })?;
+         }
+ 
+-        let write_limit = self.write_limit();
++        let prio = self
++            .send
++            .get(&id)
++            .and_then(|s| s.as_ref())
++            .map_or(0, |s| s.priority);
++        let write_limit = self.write_limit_for_priority(prio);
+         let max_send_data = self.max_send_data(id);
+         if let Some(ss) = self
+             .send
+@@ -838,6 +860,19 @@
+         Ok(())
+     }
+ 
++    /// Reserve 12.5% (256 KiB..1 MiB) of `send_window` exclusively for high-priority
++    /// (`priority > 0`: control/interactive) streams once priority scheduling is active
++    /// and `send_window >= 2 MiB`, so saturated bulk streams (`priority <= 0`) can never
++    /// starve heartbeats or interactive RPCs on connection-level flow control.
++    #[inline]
++    fn bulk_priority_reserve(&self) -> u64 {
++        if self.has_high_priority_send && self.send_window >= 2 * 1024 * 1024 {
++            (self.send_window / 8).clamp(256 * 1024, 1024 * 1024)
++        } else {
++            0
++        }
 +    }
 +
-     /// Whether MAX_STREAM_DATA frames could be sent for stream `id`
-     pub(crate) fn can_send_flow_control(&self, id: StreamId) -> bool {
-         self.recv
+     /// Returns the maximum amount of data this is allowed to be written on the connection
+     pub(crate) fn write_limit(&self) -> u64 {
+         (self.max_data - self.data_sent)
+@@ -845,6 +880,27 @@
+             .min(self.send_window.saturating_sub(self.buffered_data))
+     }
+ 
++    /// Returns the connection-level write budget available to a stream with `priority`.
++    #[inline]
++    pub(crate) fn write_limit_for_priority(&self, priority: i32) -> u64 {
++        let reserve = if priority > 0 {
++            0
++        } else {
++            self.bulk_priority_reserve()
++        };
++        let send_budget = self
++            .send_window
++            .saturating_sub(reserve)
++            .saturating_sub(self.buffered_data);
++        let peer_rem = self.max_data - self.data_sent;
++        let flow_budget = if reserve > 0 && self.max_data >= reserve.saturating_mul(4) {
++            peer_rem.saturating_sub(reserve)
++        } else {
++            peer_rem
++        };
++        flow_budget.min(send_budget)
++    }
++
+     /// Yield stream events
+     pub(crate) fn poll(&mut self) -> Option<StreamEvent> {
+         if let Some(dir) = Dir::iter().find(|&i| mem::replace(&mut self.opened[i as usize], false))
+@@ -852,19 +908,41 @@
+             return Some(StreamEvent::Opened { dir });
+         }
+ 
+-        if self.write_limit() > 0 {
+-            while let Some(id) = self.connection_blocked.pop() {
+-                let stream = match self.send.get_mut(&id).and_then(|s| s.as_mut()) {
+-                    None => continue,
+-                    Some(s) => s,
+-                };
+-
+-                debug_assert!(stream.connection_blocked);
+-                stream.connection_blocked = false;
+-
+-                // If it's no longer sensible to write to a stream (even to detect an error) then don't
+-                // report it.
+-                if stream.is_writable() && stream.max_data > stream.offset() {
++        if !self.connection_blocked.is_empty() && self.write_limit() > 0 {
++            let bulk_ok = self.write_limit_for_priority(0) > 0;
++            let mut best_pos: Option<usize> = None;
++            let mut best_prio: i32 = i32::MIN;
++            let mut i = 0;
++            while i < self.connection_blocked.len() {
++                let id = self.connection_blocked[i];
++                match self.send.get(&id).and_then(|s| s.as_ref()) {
++                    None => {
++                        self.connection_blocked.remove(i);
++                        continue;
++                    }
++                    Some(s) => {
++                        if !(s.is_writable() && s.max_data > s.offset()) {
++                            let id = self.connection_blocked.remove(i);
++                            if let Some(Some(sm)) = self.send.get_mut(&id) {
++                                debug_assert!(sm.connection_blocked);
++                                sm.connection_blocked = false;
++                            }
++                            continue;
++                        }
++                        let runnable = s.priority > 0 || bulk_ok;
++                        if runnable && s.priority > best_prio {
++                            best_prio = s.priority;
++                            best_pos = Some(i);
++                        }
++                        i += 1;
++                    }
++                }
++            }
++            if let Some(pos) = best_pos {
++                let id = self.connection_blocked.remove(pos);
++                if let Some(Some(stream)) = self.send.get_mut(&id) {
++                    debug_assert!(stream.connection_blocked);
++                    stream.connection_blocked = false;
+                     return Some(StreamEvent::Writable { id });
+                 }
+             }
+@@ -1140,6 +1218,58 @@
+     }
+ 
+     #[test]
++    fn priority_reserve_and_fifo_wakeup_prevent_bulk_starving_control() {
++        let send_win = 2 * 1024 * 1024; // 2 MiB -> 256 KiB reserve for priority > 0
++        let mut server = StreamsState::new(
++            Side::Server,
++            128u32.into(),
++            128u32.into(),
++            send_win,
++            (8 * 1024 * 1024u32).into(),
++            (4 * 1024 * 1024u32).into(),
++        );
++        server.set_params(&TransportParameters {
++            initial_max_streams_uni: 8u32.into(),
++            initial_max_data: (8 * 1024 * 1024u32).into(),
++            initial_max_stream_data_uni: (4 * 1024 * 1024u32).into(),
++            ..TransportParameters::default()
++        });
++        let (mut pending, state) = (Retransmits::default(), ConnState::Established);
++        let bulk1 = Streams { state: &mut server, conn_state: &state }.open(Dir::Uni).unwrap();
++        let bulk2 = Streams { state: &mut server, conn_state: &state }.open(Dir::Uni).unwrap();
++        let ctrl = Streams { state: &mut server, conn_state: &state }.open(Dir::Uni).unwrap();
++        SendStream { id: ctrl, state: &mut server, pending: &mut pending, conn_state: &state }
++            .set_priority(100)
++            .unwrap();
++
++        let big = vec![1u8; send_win as usize];
++        let n1 = SendStream { id: bulk1, state: &mut server, pending: &mut pending, conn_state: &state }
++            .write(&big)
++            .unwrap();
++        assert_eq!(n1 as u64, send_win - 256 * 1024);
++        assert_eq!(
++            SendStream { id: bulk1, state: &mut server, pending: &mut pending, conn_state: &state }.write(&[1; 64]),
++            Err(WriteError::Blocked)
++        );
++        assert_eq!(
++            SendStream { id: bulk2, state: &mut server, pending: &mut pending, conn_state: &state }.write(&[2; 64]),
++            Err(WriteError::Blocked)
++        );
++        let n_ctrl = SendStream { id: ctrl, state: &mut server, pending: &mut pending, conn_state: &state }
++            .write(&[9; 1024])
++            .unwrap();
++        assert_eq!(n_ctrl, 1024);
++
++        assert!(server.poll().is_none());
++
++        let send_b1 = server.send.get_mut(&bulk1).unwrap().as_mut().unwrap();
++        let _ = send_b1.pending.poll_transmit(n1);
++        server.received_ack_of(frame::StreamMeta { id: bulk1, offsets: 0..n1 as u64, fin: false });
++        assert_eq!(server.poll(), Some(StreamEvent::Writable { id: bulk1 }));
++        assert_eq!(server.poll(), Some(StreamEvent::Writable { id: bulk2 }));
++    }
++
++    #[test]
+     fn reset_releases_retained_send_storage() {
+         let mut server = make(Side::Server);
+         server.send_window = 24;
+--- a/src/connection/streams/mod.rs
++++ b/src/connection/streams/mod.rs
+@@ -240,9 +240,14 @@
+             return Err(WriteError::Blocked);
+         }
+ 
+-        let limit = self.state.write_limit();
+-
+         let max_send_data = self.state.max_send_data(self.id);
++        let prio = self
++            .state
++            .send
++            .get(&self.id)
++            .and_then(|s| s.as_ref())
++            .map_or(0, |s| s.priority);
++        let limit = self.state.write_limit_for_priority(prio);
+ 
+         let stream = self
+             .state
+@@ -366,6 +371,9 @@
+             .ok_or(ClosedStream { _private: () })?;
+ 
+         stream.priority = priority;
++        if priority > 0 {
++            self.state.has_high_priority_send = true;
++        }
+         Ok(())
+     }
+ 
 --- a/src/congestion/bbr/min_max.rs
 +++ b/src/congestion/bbr/min_max.rs
 @@ -35,6 +35,13 @@
@@ -1235,7 +1458,7 @@
                      self.recovery_state = RecoveryState::NotInRecovery;
                  }
              }
-@@ -156,66 +164,89 @@
+@@ -156,66 +164,92 @@
          }
      }
  
@@ -1274,13 +1497,14 @@
 +            .unwrap_or(Duration::ZERO);
 +        let elapsed_one_rtt = !self.min_rtt.is_zero() && elapsed > self.min_rtt;
 +
++        let flat_guard = (self.min_rtt / 5)
++            .max(self.rtt_var.saturating_mul(2))
++            .max(Duration::from_millis(20));
++        let queue_flat = self.min_rtt.is_zero()
++            || self.last_rtt <= self.min_rtt.saturating_add(flat_guard);
++
 +        if self.pacing_gain > GAIN_UNIT && elapsed_one_rtt && !congestive {
 +            let cur_bw = self.max_bandwidth.get_estimate();
-+            let flat_guard = (self.min_rtt / 5)
-+                .max(self.rtt_var.saturating_mul(2))
-+                .max(Duration::from_millis(20));
-+            let queue_flat = self.min_rtt.is_zero()
-+                || self.last_rtt <= self.min_rtt.saturating_add(flat_guard);
 +            if queue_flat
 +                && self.probe_up_rounds < 8
 +                && cur_bw >= self.probe_up_bw.saturating_mul(110) / 100
@@ -1296,9 +1520,11 @@
 +        let mut should_advance = elapsed_one_rtt;
 +        if self.pacing_gain > GAIN_UNIT && congestive {
 +            should_advance = true;
-+        } else if self.pacing_gain > GAIN_UNIT && !congestive {
-+            // Guarantee at least 1.5 RTT in clean ProbeUP so a full `min_rtt/2` delivery
-+            // window of ProbeUP-paced packets always completes before exiting into Drain.
++        } else if self.pacing_gain > GAIN_UNIT && !congestive && queue_flat {
++            // Guarantee at least 1.5 RTT in clean ProbeUP while the bottleneck queue
++            // stays flat so a full `min_rtt/2` delivery window completes; once the
++            // queue begins growing (`!queue_flat`), exit at 1.0 RTT into Drain to avoid
++            // piling up self-inflicted standing queue on high-RTT links.
 +            let min_probe_dur = self.min_rtt.saturating_add(self.min_rtt / 2);
 +            if elapsed < min_probe_dur
 +                || (self.prev_in_flight_count < self.get_target_cwnd(self.pacing_gain)
@@ -1364,7 +1590,7 @@
      }
  
      fn maybe_enter_or_exit_probe_rtt(
-@@ -228,9 +259,7 @@
+@@ -228,9 +262,7 @@
          let min_rtt_expired = self.is_min_rtt_expired(now, app_limited);
          if min_rtt_expired && !self.exiting_quiescence && self.mode != Mode::ProbeRtt {
              self.mode = Mode::ProbeRtt;
@@ -1375,7 +1601,7 @@
              self.exit_probe_rtt_at = None;
              self.probe_rtt_last_started_at = Some(now);
          }
-@@ -238,16 +267,17 @@
+@@ -238,16 +270,17 @@
          if self.mode == Mode::ProbeRtt {
              match self.exit_probe_rtt_at {
                  None => {
@@ -1397,7 +1623,7 @@
                      if !self.is_at_full_bandwidth {
                          self.enter_startup_mode();
                      } else {
-@@ -261,22 +291,20 @@
+@@ -261,22 +294,20 @@
          self.exiting_quiescence = false;
      }
  
@@ -1427,7 +1653,7 @@
          }
          self.min_cwnd
      }
-@@ -284,25 +312,27 @@
+@@ -284,25 +315,27 @@
      fn calculate_pacing_rate(&mut self) {
          let bw = self.max_bandwidth.get_estimate();
          if bw == 0 {
@@ -1467,7 +1693,7 @@
          }
      }
  
-@@ -312,89 +342,66 @@
+@@ -312,89 +345,66 @@
          }
          let mut target_window = self.get_target_cwnd(self.cwnd_gain);
          if self.is_at_full_bandwidth {
@@ -1582,7 +1808,7 @@
      }
  
      fn on_ack(
-@@ -402,14 +409,22 @@
+@@ -402,14 +412,22 @@
          now: Instant,
          sent: Instant,
          bytes: u64,
@@ -1611,7 +1837,7 @@
          }
      }
  
-@@ -427,7 +442,6 @@
+@@ -427,7 +445,6 @@
              self.round_count,
              self.max_bandwidth.get_estimate(),
          );
@@ -1619,7 +1845,7 @@
          if let Some(largest_acked_packet) = largest_packet_num_acked {
              self.max_acked_packet_number = largest_acked_packet;
          }
-@@ -438,14 +452,60 @@
+@@ -438,14 +455,60 @@
                  self.max_acked_packet_number > self.current_round_trip_end_packet_number;
              if is_round_start {
                  self.current_round_trip_end_packet_number = self.max_sent_packet_number;
@@ -1686,7 +1912,7 @@
          }
  
          if is_round_start && !self.is_at_full_bandwidth {
-@@ -453,16 +513,15 @@
+@@ -453,16 +516,15 @@
          }
  
          self.maybe_exit_startup_or_drain(now, in_flight);
@@ -1704,7 +1930,7 @@
      }
  
      fn on_congestion_event(
-@@ -472,7 +531,11 @@
+@@ -472,7 +534,11 @@
          _is_persistent_congestion: bool,
          lost_bytes: u64,
      ) {
@@ -1717,7 +1943,7 @@
      }
  
      fn on_mtu_update(&mut self, new_mtu: u16) {
-@@ -491,6 +554,19 @@
+@@ -491,6 +557,19 @@
          self.cwnd
      }
  
@@ -1737,7 +1963,7 @@
      fn metrics(&self) -> ControllerMetrics {
          ControllerMetrics {
              congestion_window: self.window(),
-@@ -519,9 +595,6 @@
+@@ -519,9 +598,6 @@
  }
  
  impl BbrConfig {
@@ -1747,7 +1973,7 @@
      pub fn initial_window(&mut self, value: u64) -> &mut Self {
          self.initial_window = value;
          self
-@@ -557,26 +630,19 @@
+@@ -557,26 +633,19 @@
          round: u64,
          max_bandwidth: u64,
      ) -> u64 {
@@ -1779,7 +2005,7 @@
          let diff = self.aggregation_epoch_bytes - expected_bytes_acked;
          self.max_ack_height.update_max(round, diff);
          diff
-@@ -585,27 +651,16 @@
+@@ -585,27 +654,16 @@
  
  #[derive(Debug, Clone, Copy, Eq, PartialEq)]
  enum Mode {
@@ -1807,7 +2033,7 @@
      Growth,
  }
  
-@@ -633,19 +688,3 @@
+@@ -633,19 +691,3 @@
  fn calculate_min_window(current_mtu: u64) -> u64 {
      4 * current_mtu
  }
@@ -1829,7 +2055,18 @@
 -const DRAIN_TO_TARGET: bool = true;
 --- a/src/connection/assembler.rs
 +++ b/src/connection/assembler.rs
-@@ -358,7 +358,7 @@
+@@ -210,7 +210,9 @@
+         // of memory allocated. This limits over-allocation in proportion to the
+         // buffered data. The constants are chosen somewhat arbitrarily and try to
+         // balance between defragmentation overhead and over-allocation.
+-        let threshold = 32768.max(buffered * 3 / 2);
++        // Compact fragmented receive slabs at 50% over-allocation (instead of 150%)
++        // so high-loss out-of-order bursts do not balloon client RSS on 512 MiB routers.
++        let threshold = 32768.max(buffered / 2);
+         // Small gapped frames hold over-allocation below the threshold, so bound the count too.
+         if over_allocation > threshold || self.data.len() > COMPACT_THRESHOLD {
+             self.defragment();
+@@ -358,7 +360,7 @@
  ///
  /// Independent of how much memory those spans over-allocate. A frame is rejected only
  /// if compaction cannot get the count back down to this.
