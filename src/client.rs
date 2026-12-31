@@ -1,4 +1,4 @@
-use crate::asym::{encode_header, probe_direct_v4, AsymClientSocket, KIND_PUNCH};
+use crate::asym::{probe_direct_v4, send_punch_async, AsymClientSocket};
 use crate::obfs::wrap_udp_socket;
 use crate::proto::{
     build_asym_transport_config, build_client_transport_config, crypto_provider,
@@ -19,7 +19,7 @@ use rand::Rng;
 use std::collections::VecDeque;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, Weak};
 use std::time::{Duration, Instant};
 use tokio::net::{TcpListener, TcpStream};
@@ -89,7 +89,10 @@ const DUAL_SHORT_LIVED_SECS: u64 = 120;
 const DUAL_STABLE_RESET_SECS: u64 = 300;
 const ASYM_ROTATE_INTERVAL: Duration = Duration::from_secs(180);
 const ASYM_PREV_DRAIN_SECS: u64 = 6;
-const ASYM_DIRECT_PROBE_INTERVAL: Duration = Duration::from_secs(600);
+const ASYM_DIRECT_PROBE_INIT_SECS: u64 = 600;
+const ASYM_DIRECT_PROBE_MAX_SECS: u64 = 3600;
+const ASYM_DIRECT_SHORT_LIVED_SECS: u64 = 900;
+const ASYM_DIRECT_STABLE_RESET_SECS: u64 = 1800;
 
 const TELEMETRY_TICK_MS: u64 = 500;
 const STREAM_BUSY_BYTES_PER_TICK: usize = 16 * 1024;
@@ -497,7 +500,7 @@ impl ActivePath {
     fn snapshot(&self, now: Instant) -> PathSnapshot {
         let mut m = self.metrics.lock().unwrap();
         let recent_opens = m.prune_recent_opens(now);
-        let stall_thresh_ms = (m.base_rtt_ms * 3.5).clamp(1500.0, 2500.0);
+        let stall_thresh_ms = tx_stall_threshold_ms(m.base_rtt_ms, m.jitter_ms);
         let suspect = m.hb_misses > 0 || m.tx_stall_ms >= stall_thresh_ms;
         PathSnapshot {
             rtt_ms: m.rtt_ms,
@@ -516,6 +519,53 @@ impl ActivePath {
             last_explore_at: m.last_explore_at,
         }
     }
+}
+
+fn tx_stall_threshold_ms(base_rtt_ms: f64, jitter_ms: f64) -> f64 {
+    (base_rtt_ms * 3.5 + jitter_ms * 4.0).clamp(1500.0, 3000.0)
+}
+
+/// True when the lane carries meaningful user-facing TX flight (`open_streams > 0` or at
+/// least `2 * MTU` in flight). Suppresses false `TX ACK stall` alarms on completely idle
+/// high-loss links where a lone 40-byte heartbeat/PING packet triggers PTO retransmission.
+fn has_meaningful_tx_flight(open_streams: usize, bytes_in_flight: u64, current_mtu: u16) -> bool {
+    if bytes_in_flight == 0 {
+        return false;
+    }
+    let min_idle_flight = (current_mtu as u64).saturating_mul(2).max(2400);
+    open_streams > 0 || bytes_in_flight >= min_idle_flight
+}
+
+fn next_direct_probe_secs_after_failure(cur_secs: u64, init_secs: u64) -> u64 {
+    let base = cur_secs.max(init_secs);
+    base.saturating_mul(2).min(ASYM_DIRECT_PROBE_MAX_SECS)
+}
+
+fn next_direct_probe_secs_after_direct_drop(cur_secs: u64, init_secs: u64, lived_secs: u64) -> u64 {
+    if lived_secs >= ASYM_DIRECT_STABLE_RESET_SECS {
+        init_secs
+    } else if lived_secs < ASYM_DIRECT_SHORT_LIVED_SECS {
+        next_direct_probe_secs_after_failure(cur_secs, init_secs)
+    } else {
+        cur_secs.max(init_secs).min(ASYM_DIRECT_PROBE_MAX_SECS)
+    }
+}
+
+fn asym_rotate_interval() -> Duration {
+    if let Ok(v) = std::env::var("QUIC_PEP_ASYM_ROTATE_SECS") {
+        if let Ok(secs) = v.parse::<u64>() {
+            if (3..=3600).contains(&secs) {
+                return Duration::from_secs(secs);
+            }
+        }
+    }
+    ASYM_ROTATE_INTERVAL
+}
+
+fn asym_direct_probe_init_override() -> Option<u64> {
+    std::env::var("QUIC_PEP_ASYM_DIRECT_PROBE_SECS")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
 }
 
 #[derive(Debug, Clone)]
@@ -1355,12 +1405,18 @@ async fn run_path_telemetry(
         prev_tick = now;
 
         let stats = path.conn.stats();
-        if stats.path.acked_bytes > prev_acked_bytes || stats.path.bytes_in_flight == 0 {
+        let open_streams = path.open_streams.load(Ordering::Relaxed);
+        let meaningful_flight = has_meaningful_tx_flight(
+            open_streams,
+            stats.path.bytes_in_flight,
+            stats.path.current_mtu,
+        );
+        if stats.path.acked_bytes > prev_acked_bytes || !meaningful_flight {
             prev_acked_bytes = stats.path.acked_bytes;
             last_ack_progress = now;
             stall_notified = false;
         }
-        let tx_stall_ms = if stats.path.bytes_in_flight > 0 {
+        let tx_stall_ms = if meaningful_flight {
             now.duration_since(last_ack_progress).as_secs_f64() * 1000.0
         } else {
             0.0
@@ -1410,7 +1466,7 @@ async fn run_path_telemetry(
         let stall_thresh_ms = {
             let mut m = path.metrics.lock().unwrap();
             m.update_telemetry(&sample);
-            (m.base_rtt_ms * 3.5).clamp(1500.0, 2500.0)
+            tx_stall_threshold_ms(m.base_rtt_ms, m.jitter_ms)
         };
         if tx_stall_ms >= stall_thresh_ms && !stall_notified {
             stall_notified = true;
@@ -1557,6 +1613,30 @@ struct AsymActiveHandle {
     server_v4: SocketAddr,
 }
 
+async fn wait_for_punch_ack(
+    sock: &AsymClientSocket,
+    expected_seq: u8,
+    timeout: Duration,
+) -> bool {
+    let ack_notify = sock.punch_ack_notify();
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        let notified = ack_notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        if sock.last_punch_ack_seq() == Some(expected_seq) {
+            return true;
+        }
+        let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if rem.is_zero() {
+            return sock.last_punch_ack_seq() == Some(expected_seq);
+        }
+        if tokio::time::timeout(rem, notified).await.is_err() {
+            return sock.last_punch_ack_seq() == Some(expected_seq);
+        }
+    }
+}
+
 async fn dial_asym_v4(
     primary_v4: Ipv4Addr,
     fallback_v6: Ipv6Addr,
@@ -1579,12 +1659,6 @@ async fn dial_asym_v4(
         SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0)),
         None,
     )?;
-    // Send initial 1-packet punch on the raw std UdpSocket before wrapping with Tokio AsyncFd
-    // to avoid spurious WouldBlock on freshly registered non-blocking fds.
-    let init_punch = encode_header(&psk, KIND_PUNCH, 0, sid);
-    udp_v4
-        .send_to(&init_punch, server_v4)
-        .context("send initial asym-v4 punch packet")?;
     let sock_v4 = wrap_udp_socket(udp_v4, &runtime, obfs_key)?;
 
     let udp_v6 = bind_udp_socket(
@@ -1594,7 +1668,11 @@ async fn dial_asym_v4(
     let sock_v6 = wrap_udp_socket(udp_v6, &runtime, obfs_key)?;
 
     let asym_sock = Arc::new(AsymClientSocket::new(
-        psk, sid, server_v6, sock_v6, sock_v4,
+        psk,
+        sid,
+        server_v6,
+        sock_v6,
+        sock_v4.clone(),
     ));
     let mut ep = Endpoint::new_with_abstract_socket(
         EndpointConfig::default(),
@@ -1605,17 +1683,16 @@ async fn dial_asym_v4(
     ep.set_default_client_config(build_asym_client_config()?);
 
     // Wait for punch ACK (retry at most once if lost -> <= 2 of 5 upstream allowance)
-    let ack_notify = asym_sock.punch_ack_notify();
     let mut punched = false;
     for attempt in 0u8..2 {
-        let notified = ack_notify.notified();
-        if attempt > 0 {
-            let _ = asym_sock.send_punch_cur(server_v4, attempt);
+        asym_sock.clear_punch_ack_seq();
+        if let Err(e) = send_punch_async(&sock_v4, &psk, sid, server_v4, attempt).await {
+            if attempt == 1 {
+                ep.close(VarInt::from_u32(0), b"punch_send_err");
+                return Err(e).context("send asym-v4 punch packet");
+            }
         }
-        if tokio::time::timeout(Duration::from_millis(1500), notified)
-            .await
-            .is_ok()
-        {
+        if wait_for_punch_ack(&asym_sock, attempt, Duration::from_millis(1500)).await {
             punched = true;
             break;
         }
@@ -1661,15 +1738,16 @@ async fn run_asym_nat_rotator(
 ) {
     let runtime: Arc<dyn quinn::Runtime> = Arc::new(quinn::TokioRuntime);
     let obfs_key = obfs.then_some(&psk);
+    let base_interval = asym_rotate_interval();
     let mut seq = 1u8;
     let mut first = true;
 
     loop {
         let wait = if first {
             first = false;
-            ASYM_ROTATE_INTERVAL + Duration::from_secs(stagger_secs)
+            base_interval + Duration::from_secs(stagger_secs)
         } else {
-            ASYM_ROTATE_INTERVAL
+            base_interval
         };
         tokio::time::sleep(wait).await;
         seq = seq.wrapping_add(1);
@@ -1683,28 +1761,57 @@ async fn run_asym_nat_rotator(
                 continue;
             }
         };
-        // Send the 1-packet punch on the raw std UdpSocket before wrapping with Tokio AsyncFd,
-        // avoiding spurious WouldBlock on freshly registered non-blocking fds.
-        let pkt = encode_header(&psk, KIND_PUNCH, seq, sock.session_id());
-        if let Err(e) = udp_v4.send_to(&pkt, server_v4) {
-            eprintln!("WARN asym-v4 NAT port rotation punch send failed: {}", e);
-            continue;
-        }
-        match wrap_udp_socket(udp_v4, &runtime, obfs_key) {
-            Ok(new_v4) => {
-                sock.install_rotated_v4(new_v4);
-                eprintln!(
-                    "INFO asym-v4 rotated IPv4 NAT punch port (sid={:02x}{:02x} seq={})",
-                    sock.session_id()[0],
-                    sock.session_id()[1],
-                    seq
-                );
-                tokio::time::sleep(Duration::from_secs(ASYM_PREV_DRAIN_SECS)).await;
-                sock.clear_prev_v4();
-            }
+        let new_v4 = match wrap_udp_socket(udp_v4, &runtime, obfs_key) {
+            Ok(s) => s,
             Err(e) => {
                 eprintln!("WARN asym-v4 failed to wrap rotation socket: {:#}", e);
+                continue;
             }
+        };
+
+        // True confirm-before-swap Make-Before-Break:
+        // Stage `new_v4` into `AsymClientSocket::pending` so Quinn immediately polls it
+        // (zero lost QUIC packets if the server switches right away), then require an
+        // authenticated `KIND_PUNCH_ACK(seq)` before promoting `pending -> cur`.
+        // If blocked or lost, abort and keep the live `cur` NAT port completely untouched.
+        sock.clear_punch_ack_seq();
+        sock.stage_rotation_v4(new_v4.clone());
+        let mut confirmed = false;
+        for attempt in 0u8..2 {
+            if let Err(e) =
+                send_punch_async(&new_v4, &psk, sock.session_id(), server_v4, seq).await
+            {
+                eprintln!(
+                    "WARN asym-v4 NAT port rotation punch send failed (attempt={}): {}",
+                    attempt + 1,
+                    e
+                );
+                break;
+            }
+            if wait_for_punch_ack(&sock, seq, Duration::from_millis(1500)).await {
+                confirmed = true;
+                break;
+            }
+        }
+
+        if confirmed {
+            sock.commit_rotation_v4();
+            eprintln!(
+                "INFO asym-v4 rotated IPv4 NAT punch port (sid={:02x}{:02x} seq={} confirmed)",
+                sock.session_id()[0],
+                sock.session_id()[1],
+                seq
+            );
+            tokio::time::sleep(Duration::from_secs(ASYM_PREV_DRAIN_SECS)).await;
+            sock.clear_prev_v4();
+        } else {
+            sock.abort_rotation_v4();
+            eprintln!(
+                "WARN asym-v4 NAT port rotation punch ACK timeout (sid={:02x}{:02x} seq={}); keeping existing IPv4 NAT port",
+                sock.session_id()[0],
+                sock.session_id()[1],
+                seq
+            );
         }
     }
 }
@@ -1716,19 +1823,36 @@ async fn wait_for_direct_v4_recovery(
     sni: String,
     psk: [u8; PSK_LEN],
     stagger_secs: u64,
+    probe_secs: Arc<AtomicU64>,
+    init_secs: u64,
 ) -> ConnectedSession {
+    if init_secs == 0 {
+        std::future::pending::<()>().await;
+    }
     let mut first = true;
     loop {
-        let wait = if first {
-            first = false;
-            ASYM_DIRECT_PROBE_INTERVAL + Duration::from_secs(stagger_secs)
+        let cur_secs = probe_secs.load(Ordering::Relaxed).max(init_secs);
+        let jitter_secs = if cur_secs >= 60 {
+            rand::thread_rng().gen_range(0..=45)
         } else {
-            ASYM_DIRECT_PROBE_INTERVAL
+            0
         };
-        tokio::time::sleep(wait).await;
+        let extra = if first {
+            first = false;
+            stagger_secs + jitter_secs
+        } else {
+            jitter_secs
+        };
+        tokio::time::sleep(Duration::from_secs(cur_secs.saturating_add(extra))).await;
         let port = pick_port(port_range.0, port_range.1);
         let server_v4 = SocketAddr::new(IpAddr::V4(primary), port);
         if !probe_direct_v4(psk, server_v4).await {
+            let next = next_direct_probe_secs_after_failure(cur_secs, init_secs);
+            probe_secs.store(next, Ordering::Relaxed);
+            eprintln!(
+                "INFO asym-v4 direct recovery probe failed on {}; backing off direct probe to {}s",
+                server_v4, next
+            );
             continue;
         }
         eprintln!(
@@ -1745,6 +1869,12 @@ async fn wait_for_direct_v4_recovery(
         )
         .await
         else {
+            let next = next_direct_probe_secs_after_failure(cur_secs, init_secs);
+            probe_secs.store(next, Ordering::Relaxed);
+            eprintln!(
+                "WARN v4 direct recovery dial failed on {}; backing off direct probe to {}s",
+                server_v4, next
+            );
             continue;
         };
         if let Err(e) = run_probation(
@@ -1756,7 +1886,12 @@ async fn wait_for_direct_v4_recovery(
         )
         .await
         {
-            eprintln!("WARN v4 direct recovery probation failed: {:#}", e);
+            let next = next_direct_probe_secs_after_failure(cur_secs, init_secs);
+            probe_secs.store(next, Ordering::Relaxed);
+            eprintln!(
+                "WARN v4 direct recovery probation failed: {:#}; backing off direct probe to {}s",
+                e, next
+            );
             continue;
         }
         return sess;
@@ -1793,6 +1928,8 @@ async fn supervise_dual_path(
     let mut use_asym = false;
     let mut pending_direct: Option<ConnectedSession> = None;
     let mut last_est_bw: f64 = INITIAL_BW_EST_MBPS;
+    let direct_probe_init = asym_direct_probe_init_override().unwrap_or(ASYM_DIRECT_PROBE_INIT_SECS);
+    let direct_probe_secs = Arc::new(AtomicU64::new(direct_probe_init));
 
     loop {
         let mut asym_handle: Option<AsymActiveHandle> = None;
@@ -2013,6 +2150,8 @@ async fn supervise_dual_path(
                 sni.clone(),
                 psk,
                 rot_stagger_secs,
+                direct_probe_secs.clone(),
+                direct_probe_init,
             );
             tokio::pin!(direct_fut);
 
@@ -2075,12 +2214,27 @@ async fn supervise_dual_path(
         }
 
         // If a Direct v4 session just dropped while IPv6 is up and asym-v4 is enabled,
-        // immediately try Asym without waiting 20s!
+        // immediately try Asym without waiting 20s, and back off direct recovery probes
+        // when direct v4 was short-lived (< 15 min) to avoid repeatedly triggering ISP blocks.
         if !is_asym_now && asym_opts.is_some() && state.has_kind_active(PathKind::V6).await {
-            eprintln!(
-                "WARN dual-active {} direct offline after {}s; immediately switching to asym-v4",
-                lane_name, lived_secs
-            );
+            if direct_probe_init > 0 {
+                let prev_dp = direct_probe_secs.load(Ordering::Relaxed);
+                let next_dp = next_direct_probe_secs_after_direct_drop(
+                    prev_dp,
+                    direct_probe_init,
+                    lived_secs,
+                );
+                direct_probe_secs.store(next_dp, Ordering::Relaxed);
+                eprintln!(
+                    "WARN dual-active {} direct offline after {}s; immediately switching to asym-v4 (next direct probe in {}s)",
+                    lane_name, lived_secs, next_dp
+                );
+            } else {
+                eprintln!(
+                    "WARN dual-active {} direct offline after {}s; immediately switching to asym-v4",
+                    lane_name, lived_secs
+                );
+            }
             use_asym = true;
             probe_secs = init_probe;
             continue;
@@ -3454,5 +3608,43 @@ mod tests {
             m4.est_bw_mbps,
             m6.est_bw_mbps
         );
+    }
+
+    #[test]
+    fn idle_heartbeat_in_flight_does_not_trigger_tx_stall_while_active_streams_do() {
+        // Completely idle lane (0 open streams) with only a lone ~80B heartbeat/PING in flight
+        // must NOT trigger TX ACK stall alarms during evening-peak packet loss.
+        assert!(!has_meaningful_tx_flight(0, 0, 1372));
+        assert!(!has_meaningful_tx_flight(0, 80, 1372));
+        assert!(!has_meaningful_tx_flight(0, 1372, 1372));
+
+        // Any active user TCP stream (even tiny 200B HTTP GET) OR >= 2*MTU in flight MUST count.
+        assert!(has_meaningful_tx_flight(1, 200, 1372));
+        assert!(has_meaningful_tx_flight(0, 2744, 1372));
+
+        // Stall threshold scales cleanly with jitter while keeping 150ms clean links at 1500ms.
+        assert!((tx_stall_threshold_ms(150.0, 5.0) - 1500.0).abs() < 1e-6);
+        assert!(tx_stall_threshold_ms(325.0, 45.0) >= 1300.0);
+        assert!(tx_stall_threshold_ms(325.0, 100.0) <= 3000.0);
+    }
+
+    #[test]
+    fn asym_direct_probe_backoff_escalates_on_failures_and_resets_after_stable_run() {
+        let init = ASYM_DIRECT_PROBE_INIT_SECS; // 600s
+        let b1 = next_direct_probe_secs_after_failure(init, init);
+        let b2 = next_direct_probe_secs_after_failure(b1, init);
+        let b3 = next_direct_probe_secs_after_failure(b2, init);
+        let b4 = next_direct_probe_secs_after_failure(b3, init);
+        assert_eq!(b1, 1200);
+        assert_eq!(b2, 2400);
+        assert_eq!(b3, 3600);
+        assert_eq!(b4, 3600);
+
+        // Short-lived direct session (7 min = 420s < 900s) doubles backoff
+        assert_eq!(next_direct_probe_secs_after_direct_drop(600, init, 420), 1200);
+        // Medium session (20 min = 1200s) holds current backoff
+        assert_eq!(next_direct_probe_secs_after_direct_drop(1200, init, 1200), 1200);
+        // Stable session (>= 30 min = 1800s) resets backoff back to 600s
+        assert_eq!(next_direct_probe_secs_after_direct_drop(3600, init, 1800), 600);
     }
 }

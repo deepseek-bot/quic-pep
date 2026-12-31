@@ -7,7 +7,7 @@ use std::fmt;
 use std::io::{self, IoSliceMut};
 use std::net::SocketAddr;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::task::{ready, Context, Poll, Waker};
 use std::time::{Duration, Instant};
@@ -22,6 +22,7 @@ pub const KIND_UP_DATA: u8 = 0x03;
 pub const KIND_PROBE_ECHO: u8 = 0x04;
 
 const SESSION_IDLE_TIMEOUT: Duration = Duration::from_secs(600);
+const NO_PUNCH_ACK_SEQ: u16 = u16::MAX;
 
 thread_local! {
     static ASYM_SEND_BUF: RefCell<Vec<u8>> = RefCell::new(Vec::with_capacity(2048));
@@ -370,20 +371,51 @@ fn strip_pepa_in_place(buf: &mut [u8], stride: usize) -> (usize, usize) {
 
 struct V4RxState {
     cur: Arc<dyn AsyncUdpSocket>,
+    pending: Option<Arc<dyn AsyncUdpSocket>>,
     prev: Option<Arc<dyn AsyncUdpSocket>>,
     waker: Option<Waker>,
+}
+
+/// Send a single authenticated `KIND_PUNCH` packet on `sock` (automatically honoring any
+/// `--obfs` wrapper), awaiting socket writability once if a freshly bound non-blocking fd
+/// returns `WouldBlock`.
+pub async fn send_punch_async(
+    sock: &Arc<dyn AsyncUdpSocket>,
+    psk: &[u8; PSK_LEN],
+    sid: [u8; 6],
+    server_v4: SocketAddr,
+    seq: u8,
+) -> io::Result<()> {
+    let pkt = encode_header(psk, KIND_PUNCH, seq, sid);
+    let tx = Transmit {
+        destination: server_v4,
+        ecn: None,
+        contents: &pkt,
+        segment_size: None,
+        src_ip: None,
+    };
+    match sock.try_send(&tx) {
+        Ok(()) => return Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
+        Err(e) => return Err(e),
+    }
+    let mut poller = sock.clone().create_io_poller();
+    std::future::poll_fn(|cx| poller.as_mut().poll_writable(cx)).await?;
+    sock.try_send(&tx)
 }
 
 /// Client-side asymmetric AsyncUdpSocket:
 /// - ALL QUIC upstream datagrams are wrapped with 16-byte PEPA UP_DATA and sent via IPv6
 /// - ALL QUIC downstream datagrams arrive directly over IPv4 on the punched socket (full GRO)
-/// - Supports Make-Before-Break IPv4 NAT port rotation (1 punch packet per new port, zero BBR drop)
+/// - Supports confirmed Make-Before-Break IPv4 NAT port rotation (`stage -> PUNCH_ACK -> commit`,
+///   or `abort` keeping `cur` intact if the new punch is dropped/blocked)
 pub struct AsymClientSocket {
     psk: [u8; PSK_LEN],
     session_id: [u8; 6],
     server_v6: SocketAddr,
     v6_up: Arc<dyn AsyncUdpSocket>,
     v4_rx: StdMutex<V4RxState>,
+    last_punch_ack_seq: AtomicU16,
     punch_ack_notify: Arc<Notify>,
 }
 
@@ -410,9 +442,11 @@ impl AsymClientSocket {
             v6_up,
             v4_rx: StdMutex::new(V4RxState {
                 cur: initial_v4,
+                pending: None,
                 prev: None,
                 waker: None,
             }),
+            last_punch_ack_seq: AtomicU16::new(NO_PUNCH_ACK_SEQ),
             punch_ack_notify: Arc::new(Notify::new()),
         }
     }
@@ -425,32 +459,50 @@ impl AsymClientSocket {
         self.punch_ack_notify.clone()
     }
 
-    /// Send exactly 1 PEPA PUNCH packet over the current IPv4 socket to open NAT mapping.
-    pub fn send_punch_cur(&self, server_v4: SocketAddr, seq: u8) -> io::Result<()> {
-        let cur = self.v4_rx.lock().unwrap().cur.clone();
-        let pkt = encode_header(&self.psk, KIND_PUNCH, seq, self.session_id);
-        let tx = Transmit {
-            destination: server_v4,
-            ecn: None,
-            contents: &pkt,
-            segment_size: None,
-            src_ip: None,
-        };
-        cur.try_send(&tx)
+    pub fn clear_punch_ack_seq(&self) {
+        self.last_punch_ack_seq
+            .store(NO_PUNCH_ACK_SEQ, Ordering::Release);
     }
 
-    /// Make-Before-Break IPv4 NAT port rotation:
-    /// install a brand-new already-punched IPv4 socket (keeping the old one for drain).
-    pub fn install_rotated_v4(&self, new_v4: Arc<dyn AsyncUdpSocket>) {
+    pub fn last_punch_ack_seq(&self) -> Option<u8> {
+        let v = self.last_punch_ack_seq.load(Ordering::Acquire);
+        (v <= u8::MAX as u16).then_some(v as u8)
+    }
+
+    /// Stage a newly bound IPv4 socket so `poll_recv` immediately receives its `KIND_PUNCH_ACK`
+    /// and any early QUIC downstream packets without replacing the live `cur` NAT port yet.
+    pub fn stage_rotation_v4(&self, new_v4: Arc<dyn AsyncUdpSocket>) {
         let waker = {
             let mut st = self.v4_rx.lock().unwrap();
-            let old = std::mem::replace(&mut st.cur, new_v4);
-            st.prev = Some(old);
+            st.pending = Some(new_v4);
             st.waker.take()
         };
         if let Some(w) = waker {
             w.wake();
         }
+    }
+
+    /// Commit a confirmed rotation: promote `pending` -> `cur`, move old `cur` -> `prev` for drain.
+    pub fn commit_rotation_v4(&self) -> bool {
+        let (committed, waker) = {
+            let mut st = self.v4_rx.lock().unwrap();
+            if let Some(new_v4) = st.pending.take() {
+                let old = std::mem::replace(&mut st.cur, new_v4);
+                st.prev = Some(old);
+                (true, st.waker.take())
+            } else {
+                (false, None)
+            }
+        };
+        if let Some(w) = waker {
+            w.wake();
+        }
+        committed
+    }
+
+    /// Abort an unconfirmed rotation: drop `pending` while keeping `cur` 100% untouched.
+    pub fn abort_rotation_v4(&self) {
+        self.v4_rx.lock().unwrap().pending = None;
     }
 
     pub fn clear_prev_v4(&self) {
@@ -467,8 +519,9 @@ impl AsymClientSocket {
         for i in 0..n {
             let len = meta[i].len.min(bufs[i].len());
             if len >= PEPA_HDR_LEN {
-                if let Some((KIND_PUNCH_ACK, _, sid)) = parse_header(&self.psk, &bufs[i][..len]) {
+                if let Some((KIND_PUNCH_ACK, rseq, sid)) = parse_header(&self.psk, &bufs[i][..len]) {
                     if sid == self.session_id {
+                        self.last_punch_ack_seq.store(rseq as u16, Ordering::Release);
                         self.punch_ack_notify.notify_waiters();
                         continue;
                     }
@@ -528,10 +581,10 @@ impl AsyncUdpSocket for AsymClientSocket {
         meta: &mut [RecvMeta],
     ) -> Poll<io::Result<usize>> {
         loop {
-            let (cur, prev) = {
+            let (cur, pending, prev) = {
                 let mut st = self.v4_rx.lock().unwrap();
                 st.waker = Some(cx.waker().clone());
-                (st.cur.clone(), st.prev.clone())
+                (st.cur.clone(), st.pending.clone(), st.prev.clone())
             };
 
             match cur.poll_recv(cx, bufs, meta) {
@@ -544,6 +597,20 @@ impl AsyncUdpSocket for AsymClientSocket {
                 }
                 Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
                 Poll::Pending => {}
+            }
+
+            if let Some(pend) = pending {
+                match pend.poll_recv(cx, bufs, meta) {
+                    Poll::Ready(Ok(n)) => {
+                        let out = self.filter_punch_acks(n, bufs, meta);
+                        if out > 0 {
+                            return Poll::Ready(Ok(out));
+                        }
+                        continue;
+                    }
+                    Poll::Ready(Err(_)) => {}
+                    Poll::Pending => {}
+                }
             }
 
             if let Some(p) = prev {
@@ -698,5 +765,86 @@ mod tests {
         assert!(is_native_v6(&native_v6));
         assert!(!is_native_v6(&a1));
         assert!(!is_native_v6(&"1.2.3.4:443".parse().unwrap()));
+    }
+
+    #[derive(Debug)]
+    struct DummyUdpSocket(SocketAddr);
+
+    #[derive(Debug)]
+    struct DummyPoller;
+
+    impl UdpPoller for DummyPoller {
+        fn poll_writable(self: Pin<&mut Self>, _cx: &mut Context) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    impl AsyncUdpSocket for DummyUdpSocket {
+        fn create_io_poller(self: Arc<Self>) -> Pin<Box<dyn UdpPoller>> {
+            Box::pin(DummyPoller)
+        }
+        fn try_send(&self, _transmit: &Transmit) -> io::Result<()> {
+            Ok(())
+        }
+        fn poll_recv(
+            &self,
+            _cx: &mut Context,
+            _bufs: &mut [IoSliceMut<'_>],
+            _meta: &mut [RecvMeta],
+        ) -> Poll<io::Result<usize>> {
+            Poll::Pending
+        }
+        fn local_addr(&self) -> io::Result<SocketAddr> {
+            Ok(self.0)
+        }
+    }
+
+    #[test]
+    fn client_rotation_abort_preserves_cur_and_commit_promotes_pending() {
+        let psk = [0x33u8; PSK_LEN];
+        let sid = [1, 2, 3, 4, 5, 6];
+        let v6_srv: SocketAddr = "[::1]:443".parse().unwrap();
+        let v6_sock: Arc<dyn AsyncUdpSocket> =
+            Arc::new(DummyUdpSocket("[::1]:50000".parse().unwrap()));
+        let orig_addr: SocketAddr = "127.0.0.1:40001".parse().unwrap();
+        let bad_addr: SocketAddr = "127.0.0.1:40002".parse().unwrap();
+        let good_addr: SocketAddr = "127.0.0.1:40003".parse().unwrap();
+
+        let asym = AsymClientSocket::new(
+            psk,
+            sid,
+            v6_srv,
+            v6_sock,
+            Arc::new(DummyUdpSocket(orig_addr)),
+        );
+        assert_eq!(asym.local_addr().unwrap(), orig_addr);
+        assert_eq!(asym.last_punch_ack_seq(), None);
+
+        // Stage a candidate that never gets PUNCH_ACK -> abort keeps orig_addr untouched
+        asym.stage_rotation_v4(Arc::new(DummyUdpSocket(bad_addr)));
+        assert_eq!(asym.local_addr().unwrap(), orig_addr);
+        asym.abort_rotation_v4();
+        assert_eq!(asym.local_addr().unwrap(), orig_addr);
+        assert!(!asym.commit_rotation_v4());
+
+        // Stage a candidate, simulate matching PUNCH_ACK(seq=7), commit promotes to good_addr
+        asym.stage_rotation_v4(Arc::new(DummyUdpSocket(good_addr)));
+        let mut ack_pkt = encode_header(&psk, KIND_PUNCH_ACK, 7, sid);
+        let mut bufs = [IoSliceMut::new(&mut ack_pkt)];
+        let mut metas = [RecvMeta {
+            addr: "127.0.0.1:443".parse().unwrap(),
+            len: PEPA_HDR_LEN,
+            stride: PEPA_HDR_LEN,
+            ecn: None,
+            dst_ip: None,
+        }];
+        assert_eq!(asym.filter_punch_acks(1, &mut bufs, &mut metas), 0);
+        assert_eq!(asym.last_punch_ack_seq(), Some(7));
+        assert!(asym.commit_rotation_v4());
+        assert_eq!(asym.local_addr().unwrap(), good_addr);
+
+        asym.clear_punch_ack_seq();
+        assert_eq!(asym.last_punch_ack_seq(), None);
+        asym.clear_prev_v4();
     }
 }
