@@ -10,6 +10,10 @@ const IP_TRANSPARENT: libc::c_int = 19;
 const IPV6_TRANSPARENT: libc::c_int = 75;
 const UDP_BUF_SIZE: usize = 8 * 1024 * 1024;
 const TCP_BUF_SIZE: usize = 4 * 1024 * 1024;
+/// LAN-facing TPROXY TCP buffer size: 512 KiB (doubled by Linux kernel to ~1 MiB)
+/// sustains 800+ Mbps even at 5ms Wi-Fi jitter while preventing paused LAN clients
+/// from absorbing 4-8 MiB per socket out of QUIC streams and exhausting router RAM / MAX_DATA.
+const TPROXY_TCP_BUF_SIZE: usize = 512 * 1024;
 
 fn set_sockopt_int(fd: libc::c_int, level: libc::c_int, name: libc::c_int, val: libc::c_int) -> io::Result<()> {
     let ret = unsafe {
@@ -87,8 +91,8 @@ pub fn bind_tproxy_v4(addr: SocketAddrV4) -> Result<TcpListener> {
     sock.set_reuse_address(true)?;
     set_sockopt_int(sock.as_raw_fd(), libc::SOL_IP, IP_TRANSPARENT, 1)
         .context("setsockopt IP_TRANSPARENT failed (need CAP_NET_ADMIN)")?;
-    let _ = sock.set_recv_buffer_size(TCP_BUF_SIZE);
-    let _ = sock.set_send_buffer_size(TCP_BUF_SIZE);
+    let _ = sock.set_recv_buffer_size(TPROXY_TCP_BUF_SIZE);
+    let _ = sock.set_send_buffer_size(TPROXY_TCP_BUF_SIZE);
     sock.set_nonblocking(true)?;
     sock.bind(&SockAddr::from(addr))
         .with_context(|| format!("bind IPv4 TPROXY {}", addr))?;
@@ -104,8 +108,8 @@ pub fn bind_tproxy_v6(addr: SocketAddrV6) -> Result<TcpListener> {
     sock.set_reuse_address(true)?;
     set_sockopt_int(sock.as_raw_fd(), libc::SOL_IPV6, IPV6_TRANSPARENT, 1)
         .context("setsockopt IPV6_TRANSPARENT failed (need CAP_NET_ADMIN)")?;
-    let _ = sock.set_recv_buffer_size(TCP_BUF_SIZE);
-    let _ = sock.set_send_buffer_size(TCP_BUF_SIZE);
+    let _ = sock.set_recv_buffer_size(TPROXY_TCP_BUF_SIZE);
+    let _ = sock.set_send_buffer_size(TPROXY_TCP_BUF_SIZE);
     sock.set_nonblocking(true)?;
     sock.bind(&SockAddr::from(addr))
         .with_context(|| format!("bind IPv6 TPROXY {}", addr))?;
