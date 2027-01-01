@@ -875,9 +875,9 @@
 +    /// moderate initial `stream_receive_window` (512 KiB..4 MiB):
 +    /// - Streams reading <= `initial_window` (deadband) stay at `initial_window`, so
 +    ///   cold paused streams with kernel TCP send buffers never trigger premature growth.
-+    /// - Active bulk streams ramp gently (`+ (bytes_read - initial) / 3`) up to
-+    ///   `min(initial * 16, 16 MiB, receive_window / 6)` (12 MiB on 72 MiB client, 16 MiB
-+    ///   on 128 MiB server), keeping single-flow 400M/250ms at full wire speed.
++    /// - Active bulk streams ramp smoothly (`+ (bytes_read - initial) / 2`) up to
++    ///   `min(initial * 16, 16 MiB, receive_window / 6)` (14 MiB on 84 MiB client, 16 MiB
++    ///   on 128 MiB server), keeping cold/warm 2M/8M ramp and 400M/250ms at full wire speed.
 +    /// - Whenever unread bytes occupy >50% of connection `receive_window`, per-stream
 +    ///   window grants throttle to `(conn_avail / 4).max(256 KiB)` so paused streams can
 +    ///   never exhaust connection-level `MAX_DATA`.
@@ -898,7 +898,7 @@
 +                .min(16 * 1024 * 1024)
 +                .min(receive_window / 6);
 +            let ramped = initial_window
-+                .saturating_add(bytes_read.saturating_sub(initial_window) / 3)
++                .saturating_add(bytes_read.saturating_sub(initial_window) / 2)
 +                .min(max_win);
 +            if conn_avail < receive_window / 2 {
 +                let pressure_cap = (conn_avail / 4).max(256 * 1024);
@@ -923,7 +923,7 @@
      }
  
      /// Update counters for removal of a stream
-@@ -1137,6 +1286,104 @@
+@@ -1137,6 +1286,107 @@
          .write(&[7; 24])
          .unwrap();
          assert_eq!(server.write_limit(), 0);
@@ -988,25 +988,28 @@
 +            128u32.into(),
 +            128u32.into(),
 +            2 * 1024 * 1024,
-+            (72 * 1024 * 1024u32).into(),
-+            (1024 * 1024u32).into(),
++            (84 * 1024 * 1024u32).into(),
++            (2 * 1024 * 1024u32).into(),
 +        );
-+        // Cold paused stream inside 1 MiB deadband stays strictly at 1 MiB
-+        assert_eq!(s.effective_stream_receive_window(0), 1024 * 1024);
-+        assert_eq!(s.effective_stream_receive_window(900 * 1024), 1024 * 1024);
-+        // Active bulk stream ramps (+ (bytes_read - 1M) / 3) up to 12 MiB (= 72 MiB / 6)
++        // Cold paused stream inside 2 MiB deadband stays strictly at 2 MiB
++        assert_eq!(s.effective_stream_receive_window(0), 2 * 1024 * 1024);
 +        assert_eq!(
-+            s.effective_stream_receive_window(19 * 1024 * 1024),
-+            7 * 1024 * 1024
++            s.effective_stream_receive_window(1800 * 1024),
++            2 * 1024 * 1024
++        );
++        // Active bulk stream ramps (+ (bytes_read - 2M) / 2) up to 14 MiB (= 84 MiB / 6)
++        assert_eq!(
++            s.effective_stream_receive_window(14 * 1024 * 1024),
++            8 * 1024 * 1024
 +        );
 +        assert_eq!(
-+            s.effective_stream_receive_window(48 * 1024 * 1024),
-+            12 * 1024 * 1024
++            s.effective_stream_receive_window(32 * 1024 * 1024),
++            14 * 1024 * 1024
 +        );
 +        // Under >50% unread pressure (conn_avail = 16 MiB), stream window throttles to conn_avail/4 = 4 MiB
-+        s.data_recvd = 56 * 1024 * 1024;
++        s.data_recvd = 68 * 1024 * 1024;
 +        assert_eq!(
-+            s.effective_stream_receive_window(48 * 1024 * 1024),
++            s.effective_stream_receive_window(32 * 1024 * 1024),
 +            4 * 1024 * 1024
 +        );
 +        // And MAX_DATA refreshes every 1 MiB under pressure

@@ -121,12 +121,12 @@ pub fn build_transport_config() -> Arc<TransportConfig> {
 
 /// Client-side transport config: 256 KiB initial_window + 2 MiB send_window per lane keeps
 /// router RAM and WAN uplink queues shallow even across 4-6 pooled QUIC tunnels (paired with
-/// dynamic delay-based `UplinkLimiter`). `receive_window = 72 MiB` paired with pressure-aware
-/// `1 MiB -> 12 MiB` per-stream auto-tuning (`1 MiB` ramp deadband + `conn_avail` throttling)
-/// keeps 20+ mixed cold/warm paused streams safely inside 512 MB router RAM with zero `MAX_DATA`
-/// deadlocks while single-flow downloads still reach 12 MiB (>1 BDP @ 400M/250ms).
+/// dynamic delay-based `UplinkLimiter`). `receive_window = 84 MiB` paired with pressure-aware
+/// `2 MiB -> 14 MiB` per-stream auto-tuning (`2 MiB` ramp deadband + `conn_avail` throttling)
+/// keeps cold/warm 2M/8M ramp at zero regression while preventing 20+ mixed paused streams
+/// from deadlocking `MAX_DATA` or OOMing 512 MB routers.
 pub fn build_client_transport_config() -> Arc<TransportConfig> {
-    build_transport_config_inner(1372, 256 * 1024, 2 * 1024 * 1024, 72 * 1024 * 1024)
+    build_transport_config_inner(1372, 256 * 1024, 2 * 1024 * 1024, 84 * 1024 * 1024)
 }
 
 /// Asymmetric IPv4 (IPv6-Up + 16B PEPA header, IPv4-Down) client transport config:
@@ -134,7 +134,7 @@ pub fn build_client_transport_config() -> Arc<TransportConfig> {
 /// upper_bound=1372 (hits exact 1400B 5G IPv4 PMTU on downstream with zero overhead;
 /// IPv6 upstream = 1372 + 16 + 48 = 1436 <= 1440 5G IPv6 MTU).
 pub fn build_asym_transport_config() -> Arc<TransportConfig> {
-    build_transport_config_inner(1372, 256 * 1024, 2 * 1024 * 1024, 72 * 1024 * 1024)
+    build_transport_config_inner(1372, 256 * 1024, 2 * 1024 * 1024, 84 * 1024 * 1024)
 }
 
 fn build_transport_config_inner(
@@ -147,10 +147,10 @@ fn build_transport_config_inner(
     let mut bbr = BbrConfig::default();
     bbr.initial_window(initial_window);
     cfg.congestion_controller_factory(Arc::new(bbr));
-    // Initial per-stream receive window starts at 1 MiB (matching server BBR initial_window)
-    // and auto-scales in patched quinn-proto up to `min(16 MiB, receive_window / 6)` strictly
-    // as data is read past a 1 MiB deadband and throttled under connection unread pressure.
-    cfg.stream_receive_window(VarInt::from_u32(1024 * 1024));
+    // Initial per-stream receive window starts at 2 MiB (>1 BDP @ 100M/150ms for zero-stall
+    // warm 2M/8M ramp) and auto-scales in patched quinn-proto up to `min(16 MiB, receive_window / 6)`
+    // past a 2 MiB deadband, throttled under connection unread pressure (`conn_avail < receive_window / 2`).
+    cfg.stream_receive_window(VarInt::from_u32(2 * 1024 * 1024));
     cfg.receive_window(VarInt::from_u32(receive_window));
     cfg.send_window(send_window);
     cfg.max_concurrent_bidi_streams(VarInt::from_u32(1024));
