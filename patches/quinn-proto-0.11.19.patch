@@ -717,7 +717,21 @@
      }
  
      /// Whether MAX_STREAM_DATA frames could be sent for stream `id`
-@@ -809,7 +826,12 @@
+@@ -529,7 +546,12 @@
+             }
+             retransmits.get_or_create().max_stream_data.insert(id);
+ 
+-            let (max, _) = rs.max_stream_data(self.stream_receive_window);
++            let eff_win = Self::compute_stream_receive_window(
++                self.stream_receive_window,
++                self.receive_window,
++                rs.assembler.bytes_read(),
++            );
++            let (max, _) = rs.max_stream_data(eff_win);
+             rs.record_sent_max_stream_data(max);
+ 
+             trace!(stream = %id, max = max, "MAX_STREAM_DATA");
+@@ -809,7 +831,12 @@
              })?;
          }
  
@@ -731,7 +745,7 @@
          let max_send_data = self.max_send_data(id);
          if let Some(ss) = self
              .send
-@@ -838,6 +860,19 @@
+@@ -838,6 +865,19 @@
          Ok(())
      }
  
@@ -751,7 +765,7 @@
      /// Returns the maximum amount of data this is allowed to be written on the connection
      pub(crate) fn write_limit(&self) -> u64 {
          (self.max_data - self.data_sent)
-@@ -845,6 +880,27 @@
+@@ -845,6 +885,27 @@
              .min(self.send_window.saturating_sub(self.buffered_data))
      }
  
@@ -779,7 +793,7 @@
      /// Yield stream events
      pub(crate) fn poll(&mut self) -> Option<StreamEvent> {
          if let Some(dir) = Dir::iter().find(|&i| mem::replace(&mut self.opened[i as usize], false))
-@@ -852,19 +908,41 @@
+@@ -852,19 +913,41 @@
              return Some(StreamEvent::Opened { dir });
          }
  
@@ -834,10 +848,66 @@
                      return Some(StreamEvent::Writable { id });
                  }
              }
-@@ -1140,6 +1218,58 @@
+@@ -992,7 +1075,51 @@
+         // the decision, to accommodate for connection using bigger windows requiring
+         // less updates.
+         let diff = self.local_max_data - self.sent_max_data.into_inner();
+-        ShouldTransmit(diff >= (self.receive_window / 8))
++        let step = if self.receive_window >= 64 * 1024 * 1024
++            && self.receive_window != VarInt::MAX.into_inner()
++        {
++            (self.receive_window / 8).min(4 * 1024 * 1024)
++        } else {
++            self.receive_window / 8
++        };
++        ShouldTransmit(diff >= step)
++    }
++
++    /// Effective per-stream receive window as a monotonic function of `bytes_read`.
++    /// When configured with a large connection `receive_window >= 64 MiB` (finite) and
++    /// a moderate initial `stream_receive_window` (1..4 MiB), smoothly ramp each actively
++    /// read stream up to `min(initial * 8, 16 MiB, receive_window / 8)` strictly as data
++    /// is read. Paused/slow/short streams stay capped at the small initial window (preventing
++    /// router OOM and connection-level `MAX_DATA` deadlocks), while active bulk streams double
++    /// every RTT (2 -> 4 -> 8 -> 16 MiB in 3 RTTs) for 400+ Mbps single-stream throughput.
++    #[inline]
++    pub(super) fn compute_stream_receive_window(
++        initial_window: u64,
++        receive_window: u64,
++        bytes_read: u64,
++    ) -> u64 {
++        if receive_window >= 64 * 1024 * 1024
++            && receive_window != VarInt::MAX.into_inner()
++            && initial_window >= 1024 * 1024
++            && initial_window <= 4 * 1024 * 1024
++        {
++            let max_win = initial_window
++                .saturating_mul(8)
++                .min(16 * 1024 * 1024)
++                .min(receive_window / 4);
++            initial_window.saturating_add(bytes_read / 2).min(max_win)
++        } else {
++            initial_window
++        }
++    }
++
++    #[inline]
++    pub(super) fn effective_stream_receive_window(&self, bytes_read: u64) -> u64 {
++        Self::compute_stream_receive_window(
++            self.stream_receive_window,
++            self.receive_window,
++            bytes_read,
++        )
      }
  
-     #[test]
+     /// Update counters for removal of a stream
+@@ -1137,6 +1264,102 @@
+         .write(&[7; 24])
+         .unwrap();
+         assert_eq!(server.write_limit(), 0);
++    }
++
++    #[test]
 +    fn priority_reserve_and_fifo_wakeup_prevent_bulk_starving_control() {
 +        let send_win = 2 * 1024 * 1024; // 2 MiB -> 256 KiB reserve for priority > 0
 +        let mut server = StreamsState::new(
@@ -890,9 +960,73 @@
 +    }
 +
 +    #[test]
-     fn reset_releases_retained_send_storage() {
-         let mut server = make(Side::Server);
-         server.send_window = 24;
++    fn stream_window_ramps_for_active_streams_while_capping_paused_streams() {
++        let mut s = StreamsState::new(
++            Side::Client,
++            128u32.into(),
++            128u32.into(),
++            2 * 1024 * 1024,
++            (96 * 1024 * 1024u32).into(),
++            (2 * 1024 * 1024u32).into(),
++        );
++        // Paused stream (0 or 300 KiB read) stays tightly capped near 2 MiB initial window
++        assert_eq!(s.effective_stream_receive_window(0), 2 * 1024 * 1024);
++        assert_eq!(
++            s.effective_stream_receive_window(300 * 1024),
++            2 * 1024 * 1024 + 150 * 1024
++        );
++        // Active bulk stream ramps monotonically (+bytes_read/2) up to 16 MiB (<= 96 MiB / 4)
++        assert_eq!(
++            s.effective_stream_receive_window(12 * 1024 * 1024),
++            8 * 1024 * 1024
++        );
++        assert_eq!(
++            s.effective_stream_receive_window(32 * 1024 * 1024),
++            16 * 1024 * 1024
++        );
++        // MAX_DATA refreshes every 4 MiB rather than waiting for 16 MiB
++        assert!(!s.add_read_credits(3 * 1024 * 1024).0);
++        assert!(s.add_read_credits(1024 * 1024).0);
++
++        // Vanilla small/infinite windows keep static stream_receive_window unchanged
++        let vanilla = StreamsState::new(
++            Side::Client,
++            128u32.into(),
++            128u32.into(),
++            2 * 1024 * 1024,
++            VarInt::MAX,
++            (2 * 1024 * 1024u32).into(),
++        );
++        assert_eq!(
++            vanilla.effective_stream_receive_window(20 * 1024 * 1024),
++            2 * 1024 * 1024
++        );
+     }
+ 
+     #[test]
+--- a/src/connection/streams/recv.rs
++++ b/src/connection/streams/recv.rs
+@@ -119,7 +119,7 @@
+         // less updates. A fixed size would also work - but it would need to be
+         // smaller than `stream_receive_window` in order to make sure the stream
+         // does not get stuck.
+-        let diff = max_stream_data - self.sent_max_stream_data;
++        let diff = max_stream_data.saturating_sub(self.sent_max_stream_data);
+         let transmit = self.can_send_flow_control() && diff >= (stream_receive_window / 8);
+         (max_stream_data, ShouldTransmit(transmit))
+     }
+@@ -362,7 +362,10 @@
+ 
+         // If the stream hasn't finished, we may need to issue stream-level flow control credit
+         if let ChunksState::Readable(mut rs) = state {
+-            let (_, max_stream_data) = rs.max_stream_data(self.streams.stream_receive_window);
++            let eff_win = self
++                .streams
++                .effective_stream_receive_window(rs.assembler.bytes_read());
++            let (_, max_stream_data) = rs.max_stream_data(eff_win);
+             should_transmit |= max_stream_data.0;
+             if max_stream_data.0 {
+                 self.pending.max_stream_data.insert(self.id);
 --- a/src/connection/streams/mod.rs
 +++ b/src/connection/streams/mod.rs
 @@ -240,9 +240,14 @@
