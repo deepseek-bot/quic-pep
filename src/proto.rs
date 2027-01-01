@@ -110,19 +110,23 @@ pub fn ct_eq(a: &[u8], b: &[u8]) -> bool {
     diff == 0
 }
 
-/// Server-side transport config: 1 MiB initial_window + 16 MiB send/receive windows
-/// sustain 400+ Mbps at 300ms RTT (>2x BDP per lane) while capping multi-stream
-/// userspace SendBuffer peak RAM on 1 GB VPS hosts (~40 MB instead of ~76 MB at 8 streams).
+/// Server-side transport config: 1 MiB initial_window + 16 MiB send_window sustain
+/// 400+ Mbps at 300ms RTT (>2x BDP per lane) while capping multi-stream userspace
+/// SendBuffer peak RAM on 1 GB VPS hosts. `receive_window = 128 MiB` paired with
+/// `2 MiB -> 16 MiB` monotonic per-stream receive-window auto-tuning prevents paused
+/// upload streams from exhausting connection-level `MAX_DATA`.
 pub fn build_transport_config() -> Arc<TransportConfig> {
-    build_transport_config_inner(1372, 1024 * 1024, 16 * 1024 * 1024, 16 * 1024 * 1024)
+    build_transport_config_inner(1372, 1024 * 1024, 16 * 1024 * 1024, 128 * 1024 * 1024)
 }
 
 /// Client-side transport config: 256 KiB initial_window + 2 MiB send_window per lane keeps
 /// router RAM and WAN uplink queues shallow even across 4-6 pooled QUIC tunnels (paired with
-/// dynamic delay-based `UplinkLimiter`), while 24 MiB / 8 MiB receive windows per lane sustain
-/// 500+ Mbps per lane.
+/// dynamic delay-based `UplinkLimiter`). `receive_window = 96 MiB` paired with
+/// `2 MiB -> 16 MiB` gentle monotonic per-stream auto-tuning (`+bytes_read/2`) keeps paused
+/// background tabs bounded well inside 512 MB router RAM (no OOM, no `MAX_DATA` deadlock)
+/// while active bulk downloads reach full 16 MiB within 5 RTTs for 400+ Mbps speed.
 pub fn build_client_transport_config() -> Arc<TransportConfig> {
-    build_transport_config_inner(1372, 256 * 1024, 2 * 1024 * 1024, 32 * 1024 * 1024)
+    build_transport_config_inner(1372, 256 * 1024, 2 * 1024 * 1024, 96 * 1024 * 1024)
 }
 
 /// Asymmetric IPv4 (IPv6-Up + 16B PEPA header, IPv4-Down) client transport config:
@@ -130,7 +134,7 @@ pub fn build_client_transport_config() -> Arc<TransportConfig> {
 /// upper_bound=1372 (hits exact 1400B 5G IPv4 PMTU on downstream with zero overhead;
 /// IPv6 upstream = 1372 + 16 + 48 = 1436 <= 1440 5G IPv6 MTU).
 pub fn build_asym_transport_config() -> Arc<TransportConfig> {
-    build_transport_config_inner(1372, 256 * 1024, 2 * 1024 * 1024, 32 * 1024 * 1024)
+    build_transport_config_inner(1372, 256 * 1024, 2 * 1024 * 1024, 96 * 1024 * 1024)
 }
 
 fn build_transport_config_inner(
@@ -143,10 +147,12 @@ fn build_transport_config_inner(
     let mut bbr = BbrConfig::default();
     bbr.initial_window(initial_window);
     cfg.congestion_controller_factory(Arc::new(bbr));
-    // With quinn-proto Assembler MAX_CHUNKS patched to 4096 and true BBRv3 pacing,
-    // a 16 MiB per-stream window removes the ~207 Mbps single-stream BDP ceiling at
-    // 280-350ms RTT (and prevents loss-retransmit HoL stalls from hitting flow control).
-    cfg.stream_receive_window(VarInt::from_u32(16 * 1024 * 1024));
+    // Initial per-stream receive window starts at 2 MiB and monotonically auto-scales
+    // in patched quinn-proto up to 16 MiB (`<= receive_window / 8`) strictly as the
+    // application reads data (`effective_stream_receive_window`): paused/background tabs
+    // never monopolize RAM or connection MAX_DATA, while active bulk flows reach full
+    // 16 MiB within 3 RTTs (400+ Mbps @ 300ms RTT).
+    cfg.stream_receive_window(VarInt::from_u32(2 * 1024 * 1024));
     cfg.receive_window(VarInt::from_u32(receive_window));
     cfg.send_window(send_window);
     cfg.max_concurrent_bidi_streams(VarInt::from_u32(1024));

@@ -965,7 +965,6 @@ fn decay_idle_loss(loss: f64, dt_secs: f64) -> f64 {
 
 pub struct ServerPathStats {
     inner: StdMutex<ServerPathInner>,
-    queued_bytes: AtomicUsize,
 }
 
 impl ServerPathStats {
@@ -991,7 +990,6 @@ impl ServerPathStats {
                 last_high_loss_at: None,
                 clean_pkts_since_strike: 0,
             }),
-            queued_bytes: AtomicUsize::new(0),
         }
     }
 
@@ -1024,23 +1022,21 @@ impl ServerPathStats {
         (snap.loss_rate, snap.rate_bps / 1_000_000.0)
     }
 
-    pub fn add_queued(&self, n: usize) {
-        self.queued_bytes.fetch_add(n, Ordering::Relaxed);
-    }
-
-    pub fn sub_queued(&self, n: usize) {
-        self.queued_bytes.fetch_sub(n, Ordering::Relaxed);
-    }
-
-    #[cfg(test)]
-    pub fn queued_bytes(&self) -> usize {
-        self.queued_bytes.load(Ordering::Relaxed)
-    }
-
     pub fn snapshot(&self, conn: &Connection) -> ServerPathSnapshot {
+        self.snapshot_with_local_queued(conn, 0)
+    }
+
+    /// Snapshot live path metrics combined with ONLY the calling stream's own local
+    /// `mpsc` channel backlog (`local_queued_bytes`). Keeping channel backlog per-stream
+    /// prevents any slow/paused stream blocked on per-stream `MAX_STREAM_DATA` flow control
+    /// from poisoning `unsent_bytes` and throttling/deadlocking unrelated streams.
+    pub fn snapshot_with_local_queued(
+        &self,
+        conn: &Connection,
+        local_queued_bytes: usize,
+    ) -> ServerPathSnapshot {
         let s = conn.stats();
-        let q_bytes = self.queued_bytes.load(Ordering::Relaxed);
-        let unsent_bytes = q_bytes.saturating_add(s.path.unsent_stream_bytes as usize);
+        let unsent_bytes = local_queued_bytes.saturating_add(s.path.unsent_stream_bytes as usize);
         let cwnd_bytes = s.path.cwnd.max(32 * 1024);
         let bytes_in_flight = s.path.bytes_in_flight;
         let bbr_bps = (s.path.bbr_bw_bytes_per_sec as f64) * 8.0;
@@ -1151,7 +1147,7 @@ impl ServerPathStats {
 
             let inst_bps = (d_tx as f64 * 8.0) / dt;
             let inst_goodput = inst_bps * (1.0 - inst_loss);
-            let was_active = unsent_bytes > 0 || bytes_in_flight > 0;
+            let was_active = s.path.unsent_stream_bytes > 0 || bytes_in_flight > 0;
             if inst_bps >= 2_000_000.0 || (was_active && d_sent >= 10) {
                 g.ewma_tx_bps = 0.65 * g.ewma_tx_bps + 0.35 * inst_goodput.max(2_000_000.0);
             } else if dt >= 5.0 {
@@ -1190,36 +1186,64 @@ impl ServerPathStats {
     }
 }
 
-/// RAII wrapper around a `StripeFrame` queued on a server path writer channel.
-/// Guarantees `ServerPathStats::queued_bytes` is decremented on write completion,
-/// channel send failure, early writer exit (e.g. client TCP RST / STOP_SENDING),
-/// or task abort — preventing permanent `queued_bytes` leaks that would disable
-/// `--stripe` on subsequent transfers over the same QUIC tunnel.
+/// Per-stream-lane counter of frames buffered in a single stream's local `mpsc` channel
+/// awaiting `write_stripe_frame`. Strictly isolated per stream (never shared across
+/// sibling streams on `ServerPathStats`) so a paused/slow stream blocked on per-stream
+/// `MAX_STREAM_DATA` can never poison connection-wide `unsent_bytes` for other streams.
+#[derive(Default)]
+struct StreamLaneQueue {
+    bytes: AtomicUsize,
+}
+
+impl StreamLaneQueue {
+    fn new() -> Arc<Self> {
+        Arc::new(Self::default())
+    }
+
+    #[inline]
+    fn add(&self, n: usize) {
+        self.bytes.fetch_add(n, Ordering::Relaxed);
+    }
+
+    #[inline]
+    fn sub(&self, n: usize) {
+        self.bytes.fetch_sub(n, Ordering::Relaxed);
+    }
+
+    #[inline]
+    fn load(&self) -> usize {
+        self.bytes.load(Ordering::Relaxed)
+    }
+}
+
+/// RAII wrapper around a `StripeFrame` queued on a single stream's lane writer channel.
+/// Guarantees `StreamLaneQueue` is decremented on write completion, channel send failure,
+/// early writer exit (e.g. client TCP RST / STOP_SENDING), or task abort.
 struct QueuedFrame {
     frame: StripeFrame,
     bytes: usize,
-    stats: Arc<ServerPathStats>,
+    queue: Arc<StreamLaneQueue>,
 }
 
 impl QueuedFrame {
-    fn new(frame: StripeFrame, stats: Arc<ServerPathStats>) -> Self {
+    fn new(frame: StripeFrame, queue: Arc<StreamLaneQueue>) -> Self {
         let bytes = match &frame {
             StripeFrame::Chunk { data, .. } => data.len(),
             StripeFrame::Eof { .. } => 0,
         };
         if bytes > 0 {
-            stats.add_queued(bytes);
+            queue.add(bytes);
         }
         Self {
             frame,
             bytes,
-            stats,
+            queue,
         }
     }
 
     fn into_frame(mut self) -> StripeFrame {
         if self.bytes > 0 {
-            self.stats.sub_queued(self.bytes);
+            self.queue.sub(self.bytes);
             self.bytes = 0;
         }
         std::mem::replace(&mut self.frame, StripeFrame::Eof { seq: 0 })
@@ -1229,7 +1253,7 @@ impl QueuedFrame {
 impl Drop for QueuedFrame {
     fn drop(&mut self) {
         if self.bytes > 0 {
-            self.stats.sub_queued(self.bytes);
+            self.queue.sub(self.bytes);
             self.bytes = 0;
         }
     }
@@ -1480,6 +1504,7 @@ pub async fn relay_bidi_mp_server(
     // Downlink: target TCP -> primary + up to N-1 healthy sibling uni-streams once >256 KiB
     let t2q = async move {
         let p_stats = primary_stats.unwrap_or_else(|| Arc::new(ServerPathStats::new(&primary_conn)));
+        let p_queued = StreamLaneQueue::new();
         let stream_cancelled = Arc::new(AtomicBool::new(false));
         let (p_tx, mut p_rx) = mpsc::channel::<QueuedFrame>(PATH_CHANNEL_CAP);
         let cancelled_p = stream_cancelled.clone();
@@ -1510,6 +1535,7 @@ pub async fn relay_bidi_mp_server(
 
         struct SecHandle {
             peer: GroupPeer,
+            queued: Arc<StreamLaneQueue>,
             tx: mpsc::Sender<QueuedFrame>,
             task: tokio::task::JoinHandle<()>,
             loss_bad_since: Option<Instant>,
@@ -1549,7 +1575,10 @@ pub async fn relay_bidi_mp_server(
                             let mut any_in_flight = false;
                             let mut i = 0;
                             while i < secs.len() {
-                                let ss = secs[i].peer.stats.snapshot(&secs[i].peer.conn);
+                                let ss = secs[i]
+                                    .peer
+                                    .stats
+                                    .snapshot_with_local_queued(&secs[i].peer.conn, secs[i].queued.load());
                                 let closed = secs[i].peer.conn.close_reason().is_some();
                                 let stalled = ss.stall_ms >= sec_stall_blackhole_ms(ss.rtt_ms);
                                 if closed || stalled {
@@ -1563,7 +1592,7 @@ pub async fn relay_bidi_mp_server(
                                         Duration::from_secs(RESCUE_MAX_AGE_SECS),
                                     ) {
                                         if p_tx
-                                            .send(QueuedFrame::new(rf, p_stats.clone()))
+                                            .send(QueuedFrame::new(rf, p_queued.clone()))
                                             .await
                                             .is_err()
                                         {
@@ -1595,7 +1624,7 @@ pub async fn relay_bidi_mp_server(
                         }
                     }
                     let _ = p_tx
-                        .send(QueuedFrame::new(StripeFrame::Eof { seq }, p_stats.clone()))
+                        .send(QueuedFrame::new(StripeFrame::Eof { seq }, p_queued.clone()))
                         .await;
                     break;
                 }
@@ -1704,6 +1733,7 @@ pub async fn relay_bidi_mp_server(
                                                 });
                                                 secs.push(SecHandle {
                                                     peer: sib,
+                                                    queued: StreamLaneQueue::new(),
                                                     tx: s_tx,
                                                     task,
                                                     loss_bad_since: None,
@@ -1741,7 +1771,8 @@ pub async fn relay_bidi_mp_server(
                                 primary_dead = true;
                                 break 'dispatch;
                             }
-                            let ps = p_stats.snapshot(&primary_conn);
+                            let ps = p_stats
+                                .snapshot_with_local_queued(&primary_conn, p_queued.load());
                             let mut sec_snaps: Vec<ServerPathSnapshot> =
                                 Vec::with_capacity(secs.len());
                             // Only healthy (low-loss) lanes anchor `fastest_rtt`, so a dying
@@ -1753,7 +1784,10 @@ pub async fn relay_bidi_mp_server(
                                 f64::INFINITY
                             };
                             for s in &secs {
-                                let ss = s.peer.stats.snapshot(&s.peer.conn);
+                                let ss = s
+                                    .peer
+                                    .stats
+                                    .snapshot_with_local_queued(&s.peer.conn, s.queued.load());
                                 if ss.loss_rate <= MAX_KEEP_LOSS_RATE {
                                     fastest_rtt = fastest_rtt.min(ss.rtt_ms);
                                 }
@@ -1856,7 +1890,7 @@ pub async fn relay_bidi_mp_server(
                                             old.recent_sent.drain_frames(Instant::now(), rescue_age)
                                         {
                                             if p_tx
-                                                .send(QueuedFrame::new(rf, p_stats.clone()))
+                                                .send(QueuedFrame::new(rf, p_queued.clone()))
                                                 .await
                                                 .is_err()
                                             {
@@ -1899,7 +1933,7 @@ pub async fn relay_bidi_mp_server(
                             if secs.is_empty() {
                                 let f = frame_opt.take().unwrap();
                                 if p_tx
-                                    .send(QueuedFrame::new(f, p_stats.clone()))
+                                    .send(QueuedFrame::new(f, p_queued.clone()))
                                     .await
                                     .is_err()
                                 {
@@ -1918,7 +1952,7 @@ pub async fn relay_bidi_mp_server(
                                 let f = frame_opt.take().unwrap();
                                 if chosen == 0 {
                                     if p_tx
-                                        .send(QueuedFrame::new(f, p_stats.clone()))
+                                        .send(QueuedFrame::new(f, p_queued.clone()))
                                         .await
                                         .is_err()
                                     {
@@ -1929,7 +1963,7 @@ pub async fn relay_bidi_mp_server(
                                     let s_idx = chosen - 1;
                                     let rescue_copy = f.clone();
                                     let sec_snap = sec_snaps[s_idx];
-                                    let qf = QueuedFrame::new(f, secs[s_idx].peer.stats.clone());
+                                    let qf = QueuedFrame::new(f, secs[s_idx].queued.clone());
                                     if let Err(send_err) = secs[s_idx].tx.send(qf).await {
                                         // Secondary failed mid-stream: rescue recent frames & resend on primary!
                                         let recovered = send_err.0.into_frame();
@@ -1947,7 +1981,7 @@ pub async fn relay_bidi_mp_server(
                                                 .drain_frames(Instant::now(), rescue_age)
                                             {
                                                 if p_tx
-                                                    .send(QueuedFrame::new(rf, p_stats.clone()))
+                                                    .send(QueuedFrame::new(rf, p_queued.clone()))
                                                     .await
                                                     .is_err()
                                                 {
@@ -1958,7 +1992,7 @@ pub async fn relay_bidi_mp_server(
                                         }
                                         if !primary_dead {
                                             if p_tx
-                                                .send(QueuedFrame::new(recovered, p_stats.clone()))
+                                                .send(QueuedFrame::new(recovered, p_queued.clone()))
                                                 .await
                                                 .is_err()
                                             {
@@ -1998,6 +2032,8 @@ pub async fn relay_bidi_mp_server(
                         // Single-lane bulk pacing: once past the 256 KiB interactive threshold,
                         // honor the same JIT unsent-buffer cap (~45ms..2 MiB) used by multi-lane
                         // striping so single-lane bulk flows never stuff 16 MiB into SendBuffer.
+                        // Uses ONLY this stream's `p_queued` + QUIC's wire-ready `unsent_stream_bytes`
+                        // so paused sibling streams blocked on `MAX_STREAM_DATA` cannot poison it.
                         if total_bytes >= STRIPE_ACTIVATE_BYTES {
                             loop {
                                 if primary_conn.close_reason().is_some()
@@ -2007,7 +2043,10 @@ pub async fn relay_bidi_mp_server(
                                     stream_aborted = true;
                                     break;
                                 }
-                                if p_stats.snapshot(&primary_conn).has_unsent_headroom() {
+                                if p_stats
+                                    .snapshot_with_local_queued(&primary_conn, p_queued.load())
+                                    .has_unsent_headroom()
+                                {
                                     break;
                                 }
                                 tokio::time::sleep(Duration::from_millis(PACING_SLEEP_MS)).await;
@@ -2017,7 +2056,7 @@ pub async fn relay_bidi_mp_server(
                             }
                         }
                         if p_tx
-                            .send(QueuedFrame::new(frame, p_stats.clone()))
+                            .send(QueuedFrame::new(frame, p_queued.clone()))
                             .await
                             .is_err()
                         {
@@ -2405,26 +2444,7 @@ mod tests {
 
     #[test]
     fn queued_frame_raii_releases_bytes_on_early_channel_drop() {
-        let stats = Arc::new(ServerPathStats {
-            inner: StdMutex::new(ServerPathInner {
-                last_sample: Instant::now(),
-                prev_tx_bytes: 0,
-                prev_sent_pkts: 0,
-                prev_lost_pkts: 0,
-                prev_acked_bytes: 0,
-                last_ack_progress: Instant::now(),
-                prev_spurious_events: 0,
-                last_spurious_at: None,
-                ewma_tx_bps: 40_000_000.0,
-                ewma_loss: 0.0,
-                last_rtt_ms: 150.0,
-                high_loss_strikes: 0,
-                cooldown_until: None,
-                last_high_loss_at: None,
-                clean_pkts_since_strike: 0,
-            }),
-            queued_bytes: AtomicUsize::new(0),
-        });
+        let queue = StreamLaneQueue::new();
 
         let (tx, mut rx) = mpsc::channel::<QueuedFrame>(PATH_CHANNEL_CAP);
         for seq in 0u64..4 {
@@ -2432,17 +2452,17 @@ mod tests {
                 seq,
                 data: Bytes::from(vec![0x42u8; 65536]),
             };
-            tx.try_send(QueuedFrame::new(f, stats.clone())).unwrap();
+            tx.try_send(QueuedFrame::new(f, queue.clone())).unwrap();
         }
-        assert_eq!(stats.queued_bytes(), 4 * 65536);
+        assert_eq!(queue.load(), 4 * 65536);
 
         // Simulate writer failing on first frame and returning early while 3 frames remain queued
         let first = rx.try_recv().unwrap();
         drop(first);
-        assert_eq!(stats.queued_bytes(), 3 * 65536);
+        assert_eq!(queue.load(), 3 * 65536);
         drop(rx);
         assert_eq!(
-            stats.queued_bytes(),
+            queue.load(),
             0,
             "dropping channel with buffered frames must release all queued_bytes"
         );
@@ -2453,11 +2473,43 @@ mod tests {
                 seq: 9,
                 data: Bytes::from(vec![1u8; 4096]),
             },
-            stats.clone(),
+            queue.clone(),
         );
-        assert_eq!(stats.queued_bytes(), 4096);
+        assert_eq!(queue.load(), 4096);
         let _recovered = qf.into_frame();
-        assert_eq!(stats.queued_bytes(), 0);
+        assert_eq!(queue.load(), 0);
+    }
+
+    #[test]
+    fn paused_stream_lane_queue_does_not_poison_sibling_streams() {
+        // Simulate 10 paused streams each holding 5 x 64 KiB = 320 KiB in their own
+        // channel/writer (blocked on per-stream MAX_STREAM_DATA). A sibling active
+        // stream has its own StreamLaneQueue at 0 and must retain full unsent headroom.
+        let mut paused_holders = Vec::new();
+        for _ in 0..10 {
+            let q = StreamLaneQueue::new();
+            let mut frames = Vec::new();
+            for seq in 0u64..5 {
+                frames.push(QueuedFrame::new(
+                    StripeFrame::Chunk {
+                        seq,
+                        data: Bytes::from(vec![0xABu8; 65536]),
+                    },
+                    q.clone(),
+                ));
+            }
+            assert_eq!(q.load(), 5 * 65536);
+            paused_holders.push((q, frames));
+        }
+
+        let active_q = StreamLaneQueue::new();
+        assert_eq!(active_q.load(), 0);
+        let snap = mk_snap(280.0, 60_000_000.0, 0.0, active_q.load());
+        assert!(
+            snap.has_unsent_headroom(),
+            "paused sibling streams must not reduce active stream's unsent headroom"
+        );
+        drop(paused_holders);
     }
 
     #[tokio::test]
