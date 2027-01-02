@@ -41,6 +41,25 @@ fn derive_mask(psk: &[u8; PSK_LEN]) -> [u8; MASK_LEN] {
     out
 }
 
+#[inline]
+fn xor_body_with_tag(body: &mut [u8], mask: &[u8; MASK_LEN], tag: [u8; 4]) {
+    let tag8 = u64::from_ne_bytes([
+        tag[0], tag[1], tag[2], tag[3], tag[0], tag[1], tag[2], tag[3],
+    ]);
+    let mut off = 0usize;
+    let len = body.len();
+    while off + 8 <= len {
+        let m_off = off & (MASK_LEN - 1);
+        let m8 = u64::from_ne_bytes(mask[m_off..m_off + 8].try_into().unwrap());
+        let p8 = u64::from_ne_bytes(body[off..off + 8].try_into().unwrap());
+        body[off..off + 8].copy_from_slice(&(p8 ^ m8 ^ tag8).to_ne_bytes());
+        off += 8;
+    }
+    for i in off..len {
+        body[i] ^= mask[i & (MASK_LEN - 1)] ^ tag[i & 3];
+    }
+}
+
 /// In-place per-datagram obfuscation with AEAD-tag feedback (zero byte overhead).
 /// Every QUIC datagram (>= 20 bytes) ends with a 16-byte AEAD tag whose last 4 bytes
 /// are cryptographically random per packet; mixing them into the header ensures even
@@ -51,9 +70,7 @@ pub fn obfs_packet(pkt: &mut [u8], mask: &[u8; MASK_LEN]) {
     if n >= 20 {
         let tag = [pkt[n - 4], pkt[n - 3], pkt[n - 2], pkt[n - 1]];
         let body = n - 4;
-        for (i, b) in pkt[..body].iter_mut().enumerate() {
-            *b ^= mask[i & (MASK_LEN - 1)] ^ tag[i & 3];
-        }
+        xor_body_with_tag(&mut pkt[..body], mask, tag);
         for i in body..n {
             pkt[i] ^= mask[i & (MASK_LEN - 1)];
         }
@@ -74,9 +91,7 @@ pub fn deobfs_packet(pkt: &mut [u8], mask: &[u8; MASK_LEN]) {
             pkt[i] ^= mask[i & (MASK_LEN - 1)];
         }
         let tag = [pkt[n - 4], pkt[n - 3], pkt[n - 2], pkt[n - 1]];
-        for (i, b) in pkt[..body].iter_mut().enumerate() {
-            *b ^= mask[i & (MASK_LEN - 1)] ^ tag[i & 3];
-        }
+        xor_body_with_tag(&mut pkt[..body], mask, tag);
     } else {
         for (i, b) in pkt.iter_mut().enumerate() {
             *b ^= mask[i & (MASK_LEN - 1)];
@@ -230,5 +245,43 @@ mod tests {
         deobfs_packet(&mut p2, &mask);
         assert_eq!(&p1[..5], &[0xc3, 0x00, 0x00, 0x00, 0x01]);
         assert_eq!(&p2[..5], &[0xc3, 0x00, 0x00, 0x00, 0x01]);
+    }
+
+    #[test]
+    fn word_xor_matches_byte_reference_bit_for_bit() {
+        let psk = [0x9du8; PSK_LEN];
+        let mask = derive_mask(&psk);
+
+        for len in [
+            0usize, 1, 7, 8, 19, 20, 21, 27, 28, 29, 63, 64, 65, 1199, 1200, 1372, 2047, 2048,
+            2049, 2052, 2055, 2056, 2057, 2100,
+        ] {
+            let orig: Vec<u8> = (0..len).map(|i| ((i * 53 + 7) & 0xff) as u8).collect();
+            let mut fast = orig.clone();
+            let mut ref_buf = orig.clone();
+
+            obfs_packet(&mut fast, &mask);
+            if len >= 20 {
+                let tag = [
+                    ref_buf[len - 4],
+                    ref_buf[len - 3],
+                    ref_buf[len - 2],
+                    ref_buf[len - 1],
+                ];
+                for (i, b) in ref_buf[..len - 4].iter_mut().enumerate() {
+                    *b ^= mask[i & (MASK_LEN - 1)] ^ tag[i & 3];
+                }
+                for i in (len - 4)..len {
+                    ref_buf[i] ^= mask[i & (MASK_LEN - 1)];
+                }
+            } else {
+                for (i, b) in ref_buf.iter_mut().enumerate() {
+                    *b ^= mask[i & (MASK_LEN - 1)];
+                }
+            }
+            assert_eq!(fast, ref_buf, "wire mismatch vs byte reference for len={}", len);
+            deobfs_packet(&mut fast, &mask);
+            assert_eq!(fast, orig, "decode mismatch for len={}", len);
+        }
     }
 }
