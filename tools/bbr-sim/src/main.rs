@@ -643,6 +643,30 @@ fn run_suite() {
         ..Default::default()
     });
     println!("| **C11** 3% dn + 5% up loss | {} |", rs.iter().map(format_single).collect::<Vec<_>>().join(" | "));
+
+    // 12. C12: vs Cubic, 0.25 BDP shallow buffer (loss-aware inflight_hi fairness test)
+    let rs = run_variants_par(&variants, |v| SimConfig {
+        flows: vec![v.into(), "cubic".into()],
+        starts: vec![0.0, 0.0],
+        buf_bdp: 0.25,
+        secs: 120.0,
+        from: 60.0,
+        jitter_us: 1000,
+        ..Default::default()
+    });
+    println!("| **C12** vs Cubic 0.25 BDP | {} |", rs.iter().map(format_pair).collect::<Vec<_>>().join(" | "));
+
+    // 13. C13: 2x self late-join, 0.25 BDP shallow buffer (drop reduction test)
+    let rs = run_variants_par(&variants, |v| SimConfig {
+        flows: vec![v.into(), v.into()],
+        starts: vec![0.0, 20.0],
+        buf_bdp: 0.25,
+        secs: 80.0,
+        from: 40.0,
+        jitter_us: 1000,
+        ..Default::default()
+    });
+    println!("| **C13** 2x self 0.25 BDP | {} |", rs.iter().map(format_pair).collect::<Vec<_>>().join(" | "));
 }
 
 fn main() {

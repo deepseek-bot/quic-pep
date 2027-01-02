@@ -317,16 +317,20 @@ async fn handle_relay_stream(
             .context("relay header timeout")??;
     let _ = send.set_priority(PRIO_INTERACTIVE);
 
-    let dial_timeout = Duration::from_secs(10);
+    let dial_timeout = Duration::from_secs(4);
     let tcp_res = match target {
-        RelayTarget::V4 { dst, port } => connect_tcp_v4(dst, port, dial_timeout).await,
+        RelayTarget::V4 { dst, port } => connect_tcp_v4(dst, port, dial_timeout)
+            .await
+            .with_context(|| format!("dial {}:{}", dst, port)),
         RelayTarget::V6 { src, dst, port } => {
             if !v6_in_prefix(src, v6_net, v6_len) {
                 let _ = send.reset(VarInt::from_u32(1));
                 let _ = recv.stop(VarInt::from_u32(1));
                 return Err(anyhow!("rejected disallowed source IPv6 {}", src));
             }
-            connect_tcp_v6_transparent(src, dst, port, dial_timeout).await
+            connect_tcp_v6_transparent(src, dst, port, dial_timeout)
+                .await
+                .with_context(|| format!("dial [{}]:{} (src {})", dst, port, src))
         }
     };
 
