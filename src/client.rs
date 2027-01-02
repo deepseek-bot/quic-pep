@@ -552,6 +552,27 @@ fn next_direct_probe_secs_after_direct_drop(cur_secs: u64, init_secs: u64, lived
     }
 }
 
+/// When all tunnel paths drop simultaneously (WAN reconnect, SIM switch, or ISP
+/// failover), clear sticky `use_asym` and reset `direct_probe_secs` backoff so a
+/// clean new uplink immediately uses direct IPv4 instead of waiting up to 3600s.
+fn reset_asym_after_all_paths_down(
+    use_asym: &mut bool,
+    direct_probe_secs: &AtomicU64,
+    direct_probe_init: u64,
+    lane_name: &str,
+) {
+    *use_asym = false;
+    if direct_probe_init > 0 {
+        let prev = direct_probe_secs.swap(direct_probe_init, Ordering::Relaxed);
+        if prev != direct_probe_init {
+            eprintln!(
+                "INFO dual-active {} resetting asym-v4 direct probe backoff {}s -> {}s after all paths dropped",
+                lane_name, prev, direct_probe_init
+            );
+        }
+    }
+}
+
 fn asym_rotate_interval() -> Duration {
     if let Ok(v) = std::env::var("QUIC_PEP_ASYM_ROTATE_SECS") {
         if let Ok(secs) = v.parse::<u64>() {
@@ -1970,6 +1991,14 @@ async fn supervise_dual_path(
                         // If IPv6 is also down, return to direct mode on next attempt
                         use_asym = false;
                     }
+                    if !other_up {
+                        reset_asym_after_all_paths_down(
+                            &mut use_asym,
+                            &direct_probe_secs,
+                            direct_probe_init,
+                            &lane_name,
+                        );
+                    }
                     let wait_secs = if other_up {
                         probe_secs
                     } else {
@@ -1981,7 +2010,14 @@ async fn supervise_dual_path(
                     );
                     tokio::select! {
                         _ = tokio::time::sleep(Duration::from_secs(wait_secs)) => {}
-                        _ = state.both_down_notify.notified(), if other_up => {}
+                        _ = state.both_down_notify.notified(), if other_up => {
+                            reset_asym_after_all_paths_down(
+                                &mut use_asym,
+                                &direct_probe_secs,
+                                direct_probe_init,
+                                &lane_name,
+                            );
+                        }
                     }
                     probe_secs = probe_secs.saturating_mul(2).min(max_probe);
                     continue;
@@ -2019,6 +2055,12 @@ async fn supervise_dual_path(
                     tokio::select! {
                         _ = tokio::time::sleep(Duration::from_secs(wait_secs)) => {}
                         _ = state.both_down_notify.notified(), if other_up => {
+                            reset_asym_after_all_paths_down(
+                                &mut use_asym,
+                                &direct_probe_secs,
+                                direct_probe_init,
+                                &lane_name,
+                            );
                             eprintln!(
                                 "INFO dual-active {} waking early because all paths are down",
                                 lane_name
@@ -2245,6 +2287,12 @@ async fn supervise_dual_path(
         let wait_secs = if any_left {
             probe_secs
         } else {
+            reset_asym_after_all_paths_down(
+                &mut use_asym,
+                &direct_probe_secs,
+                direct_probe_init,
+                &lane_name,
+            );
             eprintln!(
                 "WARN dual-active all paths down; TPROXY disabled (fallback awg0); retrying {} in {}s",
                 lane_name, init_probe
@@ -2266,6 +2314,12 @@ async fn supervise_dual_path(
         tokio::select! {
             _ = tokio::time::sleep(Duration::from_secs(wait_secs)) => {}
             _ = state.both_down_notify.notified(), if any_left => {
+                reset_asym_after_all_paths_down(
+                    &mut use_asym,
+                    &direct_probe_secs,
+                    direct_probe_init,
+                    &lane_name,
+                );
                 eprintln!(
                     "INFO dual-active {} waking early because all paths dropped",
                     lane_name
@@ -3648,5 +3702,12 @@ mod tests {
         assert_eq!(next_direct_probe_secs_after_direct_drop(1200, init, 1200), 1200);
         // Stable session (>= 30 min = 1800s) resets backoff back to 600s
         assert_eq!(next_direct_probe_secs_after_direct_drop(3600, init, 1800), 600);
+
+        // Full outage / SIM switch resets sticky asym flag and backs off to init
+        let mut use_asym = true;
+        let cur = AtomicU64::new(3600);
+        reset_asym_after_all_paths_down(&mut use_asym, &cur, init, "v4");
+        assert!(!use_asym);
+        assert_eq!(cur.load(Ordering::Relaxed), init);
     }
 }

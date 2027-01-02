@@ -573,7 +573,14 @@ pub async fn relay_bidi_mp_client(
     let primary_reader = async move {
         let mut rx_slab = BytesMut::with_capacity(RX_SLAB_CAP);
         loop {
-            match read_stripe_frame(&mut q_recv, &mut rx_slab).await {
+            let res = tokio::select! {
+                _ = p_tx.closed() => {
+                    let _ = q_recv.stop(VarInt::from_u32(0));
+                    break;
+                }
+                r = read_stripe_frame(&mut q_recv, &mut rx_slab) => r,
+            };
+            match res {
                 Ok(Some(f)) => {
                     if p_tx.send(f).await.is_err() {
                         let _ = q_recv.stop(VarInt::from_u32(0));
@@ -592,6 +599,7 @@ pub async fn relay_bidi_mp_client(
     struct SecRxLane {
         rx: mpsc::Receiver<StripeFrame>,
         last_seq: u64,
+        rescuing: bool,
     }
 
     let hub_q2t = hub.clone();
@@ -614,21 +622,21 @@ pub async fn relay_bidi_mp_client(
                 break;
             }
 
-            // Compute deadlock-free per-lane backpressure:
-            // Only pause lanes strictly ahead of `next_seq + 8` AND strictly ahead of
-            // the lowest `last_seq` among all live lanes, guaranteeing the lane carrying
-            // `next_seq` is NEVER paused.
-            // Stall watchdog: if `next_seq` makes zero progress for CLIENT_STALL_UNPAUSE_MS
-            // (e.g. a secondary lane silently blackholed while the server rescued missing
-            // frames onto primary), unpause primary; once rescued frames arrive (`seq < last_p_seq`
-            // or primary advances `next_seq`), stay in continuous `p_rescuing` drain mode so
-            // all rescued frames flush at full line rate instead of pausing after every frame.
+            // Compute deadlock-free per-lane backpressure symmetrically across primary and
+            // all secondary lanes: only pause lanes strictly ahead of `next_seq + 8` AND
+            // strictly ahead of `min_live_seq`. When `next_seq` stalls for
+            // `CLIENT_STALL_UNPAUSE_MS` (either secondary OR primary blackholed while the
+            // surviving sibling carries rescued frames), unpause and stay in continuous
+            // rescuing drain mode until backlog clears.
             let over_hi = reorder.pending_bytes() >= REORDER_PAUSE_BYTES
                 || budget.global_bytes() >= GLOBAL_REORDER_PAUSE_BYTES;
             let hard_cap = MAX_REORDER_BYTES.saturating_sub(2 * 1024 * 1024);
             let global_hard_hit = budget.global_bytes() >= GLOBAL_REORDER_MAX_BYTES;
             if !over_hi || reorder.pending_bytes() >= hard_cap || global_hard_hit {
                 p_rescuing = false;
+                for s in &mut secs {
+                    s.rescuing = false;
+                }
             }
             let guard_seq = reorder.next_seq().saturating_add(8);
             let mut min_live_seq = u64::MAX;
@@ -638,18 +646,23 @@ pub async fn relay_bidi_mp_client(
             for s in &secs {
                 min_live_seq = min_live_seq.min(s.last_seq);
             }
-            let stall_unpause_p = over_hi
-                && (p_rescuing
-                    || last_advance.elapsed() >= Duration::from_millis(CLIENT_STALL_UNPAUSE_MS))
-                && reorder.pending_bytes() < hard_cap
-                && !global_hard_hit;
+            let stalled_watchdog =
+                last_advance.elapsed() >= Duration::from_millis(CLIENT_STALL_UNPAUSE_MS);
+            let can_unpause = reorder.pending_bytes() < hard_cap && !global_hard_hit;
+            let stall_unpause_p = over_hi && (p_rescuing || stalled_watchdog) && can_unpause;
             let pause_p =
                 over_hi && !stall_unpause_p && last_p_seq > guard_seq && last_p_seq > min_live_seq;
+            let any_sec_paused = over_hi
+                && secs.iter().any(|s| {
+                    let unpause_s = (s.rescuing || stalled_watchdog) && can_unpause;
+                    !unpause_s && s.last_seq > guard_seq && s.last_seq > min_live_seq
+                });
+            let any_paused = pause_p || any_sec_paused;
 
             enum Event {
                 Frame {
                     frame: StripeFrame,
-                    from_primary: bool,
+                    lane_idx: Option<usize>,
                     is_rescue: bool,
                 },
                 PrimaryDone,
@@ -661,7 +674,11 @@ pub async fn relay_bidi_mp_client(
                 if !new_sec_closed {
                     match new_sec_rx.poll_recv(cx) {
                         Poll::Ready(Some(rx)) => {
-                            secs.push(SecRxLane { rx, last_seq: 0 });
+                            secs.push(SecRxLane {
+                                rx,
+                                last_seq: 0,
+                                rescuing: false,
+                            });
                             return Poll::Ready(Event::StateChanged);
                         }
                         Poll::Ready(None) => {
@@ -685,7 +702,7 @@ pub async fn relay_bidi_mp_client(
                             };
                             return Poll::Ready(Event::Frame {
                                 frame: f,
-                                from_primary: true,
+                                lane_idx: None,
                                 is_rescue,
                             });
                         }
@@ -704,20 +721,30 @@ pub async fn relay_bidi_mp_client(
                     for offset in 0..n {
                         let idx = (start + offset) % n;
                         let s_seq = secs[idx].last_seq;
-                        let pause_s = over_hi && s_seq > guard_seq && s_seq > min_live_seq;
+                        let stall_unpause_s =
+                            over_hi && (secs[idx].rescuing || stalled_watchdog) && can_unpause;
+                        let pause_s = over_hi
+                            && !stall_unpause_s
+                            && s_seq > guard_seq
+                            && s_seq > min_live_seq;
                         if pause_s {
                             continue;
                         }
                         match secs[idx].rx.poll_recv(cx) {
                             Poll::Ready(Some(f)) => {
-                                if let StripeFrame::Chunk { seq, .. } = &f {
-                                    secs[idx].last_seq = secs[idx].last_seq.max(*seq);
-                                }
+                                let is_rescue = match &f {
+                                    StripeFrame::Chunk { seq, .. } => {
+                                        let regressed = *seq < secs[idx].last_seq;
+                                        secs[idx].last_seq = secs[idx].last_seq.max(*seq);
+                                        regressed
+                                    }
+                                    StripeFrame::Eof { .. } => false,
+                                };
                                 rr = idx.wrapping_add(1);
                                 return Poll::Ready(Event::Frame {
                                     frame: f,
-                                    from_primary: false,
-                                    is_rescue: false,
+                                    lane_idx: Some(idx),
+                                    is_rescue,
                                 });
                             }
                             Poll::Ready(None) => {
@@ -732,7 +759,7 @@ pub async fn relay_bidi_mp_client(
                 Poll::Pending
             });
 
-            let ev = if pause_p {
+            let ev = if any_paused {
                 let deadline = tokio::time::Instant::from_std(
                     last_advance + Duration::from_millis(CLIENT_STALL_UNPAUSE_MS),
                 );
@@ -744,12 +771,12 @@ pub async fn relay_bidi_mp_client(
                 poll_lanes.await
             };
 
-            let (frame, from_primary, is_rescue) = match ev {
+            let (frame, lane_idx, is_rescue) = match ev {
                 Event::Frame {
                     frame,
-                    from_primary,
+                    lane_idx,
                     is_rescue,
-                } => (frame, from_primary, is_rescue),
+                } => (frame, lane_idx, is_rescue),
                 Event::PrimaryDone => {
                     if reorder.is_eof() {
                         let _ = tcp_w.shutdown().await;
@@ -771,16 +798,25 @@ pub async fn relay_bidi_mp_client(
             if !ready.is_empty() {
                 last_advance = Instant::now();
             }
-            if from_primary {
-                if is_rescue || (stall_unpause_p && !ready.is_empty()) {
-                    p_rescuing = true;
-                } else if !is_rescue
-                    && ready.is_empty()
-                    && (reorder.pending_bytes() >= REORDER_PAUSE_BYTES
-                        || budget.global_bytes() >= GLOBAL_REORDER_PAUSE_BYTES)
-                {
-                    p_rescuing = false;
+            let still_over_hi = reorder.pending_bytes() >= REORDER_PAUSE_BYTES
+                || budget.global_bytes() >= GLOBAL_REORDER_PAUSE_BYTES;
+            match lane_idx {
+                None => {
+                    if is_rescue || (stall_unpause_p && !ready.is_empty()) {
+                        p_rescuing = true;
+                    } else if !is_rescue && ready.is_empty() && still_over_hi {
+                        p_rescuing = false;
+                    }
                 }
+                Some(idx) if idx < secs.len() => {
+                    let unpause_s = over_hi && (secs[idx].rescuing || stalled_watchdog) && can_unpause;
+                    if is_rescue || (unpause_s && !ready.is_empty()) {
+                        secs[idx].rescuing = true;
+                    } else if !is_rescue && ready.is_empty() && still_over_hi {
+                        secs[idx].rescuing = false;
+                    }
+                }
+                _ => {}
             }
             if !ready.is_empty() {
                 match write_bytes_vectored(&mut tcp_w, &ready).await {
@@ -1461,6 +1497,148 @@ impl GroupRegistry {
     }
 }
 
+struct SecHandle {
+    peer: GroupPeer,
+    queued: Arc<StreamLaneQueue>,
+    tx: mpsc::Sender<QueuedFrame>,
+    task: tokio::task::JoinHandle<()>,
+    loss_bad_since: Option<Instant>,
+    rtt_bad_since: Option<Instant>,
+    recent_sent: RecentSentRing,
+}
+
+async fn open_secondary_lane(
+    sib: GroupPeer,
+    uid: u64,
+    stream_cancelled: Arc<AtomicBool>,
+) -> Option<SecHandle> {
+    let mut uni = sib.conn.open_uni().await.ok()?;
+    let _ = uni.set_priority(PRIO_BULK);
+    let mut hdr = [0u8; 9];
+    hdr[0] = UNI_STRIPE_MAGIC;
+    hdr[1..9].copy_from_slice(&uid.to_be_bytes());
+    if uni.write_all(&hdr).await.is_err() {
+        return None;
+    }
+    let (s_tx, mut s_rx) = mpsc::channel::<QueuedFrame>(PATH_CHANNEL_CAP);
+    let task = tokio::spawn(async move {
+        let mut hdr_slab = BytesMut::with_capacity(HDR_SLAB_CAP);
+        while let Some(qf) = s_rx.recv().await {
+            if stream_cancelled.load(Ordering::Relaxed) {
+                let _ = uni.reset(VarInt::from_u32(0));
+                return;
+            }
+            let res = write_stripe_frame(&mut uni, &qf.frame, &mut hdr_slab).await;
+            drop(qf);
+            if res.is_err() {
+                return;
+            }
+        }
+        if stream_cancelled.load(Ordering::Relaxed) {
+            let _ = uni.reset(VarInt::from_u32(0));
+        } else {
+            let _ = uni.finish();
+        }
+    });
+    Some(SecHandle {
+        peer: sib,
+        queued: StreamLaneQueue::new(),
+        tx: s_tx,
+        task,
+        loss_bad_since: None,
+        rtt_bad_since: None,
+        recent_sent: RecentSentRing::new(),
+    })
+}
+
+async fn try_open_emergency_secondary(
+    gid: [u8; GROUP_ID_LEN],
+    primary_stable_id: usize,
+    uid: u64,
+    registry: &GroupRegistry,
+    secs: &[SecHandle],
+    stream_cancelled: &Arc<AtomicBool>,
+) -> Option<SecHandle> {
+    let mut cands: Vec<(GroupPeer, ServerPathSnapshot)> = registry
+        .pick_siblings(gid, primary_stable_id)
+        .into_iter()
+        .filter(|sib| !secs.iter().any(|s| s.peer.stable_id == sib.stable_id))
+        .filter_map(|sib| {
+            let ss = sib.stats.snapshot(&sib.conn);
+            if sib.conn.close_reason().is_some()
+                || ss.stall_ms >= sec_stall_blackhole_ms(ss.rtt_ms)
+            {
+                return None;
+            }
+            Some((sib, ss))
+        })
+        .collect();
+    cands.sort_by(|(_, a), (_, b)| {
+        let a_bad = a.loss_rate > MAX_KEEP_LOSS_RATE;
+        let b_bad = b.loss_rate > MAX_KEEP_LOSS_RATE;
+        a_bad
+            .cmp(&b_bad)
+            .then_with(|| a.eta_ms(COPY_BUF_SIZE).total_cmp(&b.eta_ms(COPY_BUF_SIZE)))
+    });
+    for (sib, _) in cands {
+        if let Some(h) = open_secondary_lane(sib, uid, stream_cancelled.clone()).await {
+            return Some(h);
+        }
+    }
+    None
+}
+
+fn pick_best_live_secondary(secs: &[SecHandle]) -> Option<usize> {
+    let mut best: Option<(usize, f64)> = None;
+    for (idx, s) in secs.iter().enumerate() {
+        if s.peer.conn.close_reason().is_some() || s.tx.is_closed() {
+            continue;
+        }
+        let ss = s
+            .peer
+            .stats
+            .snapshot_with_local_queued(&s.peer.conn, s.queued.load());
+        if ss.stall_ms >= sec_stall_blackhole_ms(ss.rtt_ms) {
+            continue;
+        }
+        let eta = ss.eta_ms(COPY_BUF_SIZE);
+        if best.map_or(true, |(_, b_eta)| eta < b_eta) {
+            best = Some((idx, eta));
+        }
+    }
+    best.map(|(idx, _)| idx)
+}
+
+async fn drain_primary_rescue_to_sec(
+    p_recent_sent: &mut RecentSentRing,
+    sec: &mut SecHandle,
+) -> usize {
+    let mut rescued = 0usize;
+    let ss = sec
+        .peer
+        .stats
+        .snapshot_with_local_queued(&sec.peer.conn, sec.queued.load());
+    let target_bytes = (ss.bytes_in_flight as usize)
+        .saturating_add(ss.unsent_bytes)
+        .saturating_add(1024 * 1024);
+    let now = Instant::now();
+    for (rf, rsz) in p_recent_sent.drain_frames(now, Duration::from_secs(RESCUE_MAX_AGE_SECS)) {
+        let copy = rf.clone();
+        if sec.tx.send(QueuedFrame::new(rf, sec.queued.clone())).await.is_err() {
+            break;
+        }
+        sec.recent_sent.push(
+            copy,
+            rsz,
+            now,
+            target_bytes,
+            Duration::from_secs(RESCUE_MAX_AGE_SECS),
+        );
+        rescued += 1;
+    }
+    rescued
+}
+
 /// Server-side bidirectional relay with adaptive N-way bandwidth-probing Min-ETA downlink striping.
 pub async fn relay_bidi_mp_server(
     tcp: tokio::net::TcpStream,
@@ -1525,24 +1703,25 @@ pub async fn relay_bidi_mp_server(
                         demoted = true;
                     }
                 }
-                if res.is_err() {
-                    cancelled_p.store(true, Ordering::Relaxed);
+                if let Err(e) = res {
+                    // Explicit client stream reset/STOP_SENDING aborts the whole stream;
+                    // transport ConnectionLost leaves `cancelled_p=false` so healthy
+                    // secondary lanes can symmetrically rescue primary's in-flight frames.
+                    let conn_lost = e
+                        .downcast_ref::<quinn::WriteError>()
+                        .is_some_and(|we| matches!(we, quinn::WriteError::ConnectionLost(_)));
+                    if !conn_lost {
+                        cancelled_p.store(true, Ordering::Relaxed);
+                    }
                     return;
                 }
             }
             let _ = q_send.finish();
         });
 
-        struct SecHandle {
-            peer: GroupPeer,
-            queued: Arc<StreamLaneQueue>,
-            tx: mpsc::Sender<QueuedFrame>,
-            task: tokio::task::JoinHandle<()>,
-            loss_bad_since: Option<Instant>,
-            rtt_bad_since: Option<Instant>,
-            recent_sent: RecentSentRing,
-        }
         let mut secs: Vec<SecHandle> = Vec::new();
+        let mut p_recent_sent = RecentSentRing::new();
+        let mut primary_blackholed = false;
         let mut last_sec_try: Option<Instant> = None;
         let mut bulk_handle: Option<BulkActivityHandle> = None;
         let mut stream_aborted = false;
@@ -1557,22 +1736,99 @@ pub async fn relay_bidi_mp_server(
             }
             match tcp_r.read_buf(&mut buf).await {
                 Ok(0) => {
-                    // Before closing primary on TCP EOF, briefly monitor active secondary
-                    // lanes so a silent blackhole on the tail of a transfer still gets
-                    // rescued onto primary instead of hanging EOF for 25s.
-                    if !secs.is_empty()
-                        && primary_conn.close_reason().is_none()
-                        && !p_tx.is_closed()
-                        && !stream_cancelled.load(Ordering::Relaxed)
-                    {
+                    if stream_cancelled.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    let primary_closed = primary_conn.close_reason().is_some() || p_tx.is_closed();
+                    if primary_blackholed || primary_closed {
+                        if secs.is_empty() {
+                            if let Some(gid) = group_id {
+                                if let Some(h) = try_open_emergency_secondary(
+                                    gid,
+                                    primary_conn.stable_id(),
+                                    uid,
+                                    &registry,
+                                    &secs,
+                                    &stream_cancelled,
+                                )
+                                .await
+                                {
+                                    secs.push(h);
+                                }
+                            }
+                        }
+                        if let Some(s_idx) = pick_best_live_secondary(&secs) {
+                            if !primary_blackholed {
+                                let rescued = drain_primary_rescue_to_sec(
+                                    &mut p_recent_sent,
+                                    &mut secs[s_idx],
+                                )
+                                .await;
+                                primary_blackholed = true;
+                                eprintln!(
+                                    "INFO mp-stripe eof-rescue primary (uid={} reason=primary_closed rescued={})",
+                                    uid, rescued
+                                );
+                            }
+                            let _ = secs[s_idx]
+                                .tx
+                                .send(QueuedFrame::new(
+                                    StripeFrame::Eof { seq },
+                                    secs[s_idx].queued.clone(),
+                                ))
+                                .await;
+                        }
+                        break;
+                    }
+
+                    // Send EOF on primary immediately (0ms added latency on healthy paths).
+                    let _ = p_tx
+                        .send(QueuedFrame::new(StripeFrame::Eof { seq }, p_queued.clone()))
+                        .await;
+
+                    // When striped secondaries are active, monitor BOTH secondaries and
+                    // primary briefly so a silent blackhole on the tail of a transfer
+                    // symmetrically rescues trapped frames onto the surviving lane.
+                    if !secs.is_empty() && !stream_cancelled.load(Ordering::Relaxed) {
                         let eof_deadline = Instant::now() + Duration::from_secs(4);
                         while !secs.is_empty()
                             && Instant::now() < eof_deadline
-                            && primary_conn.close_reason().is_none()
-                            && !p_tx.is_closed()
                             && !stream_cancelled.load(Ordering::Relaxed)
                         {
-                            let mut any_in_flight = false;
+                            let ps = p_stats
+                                .snapshot_with_local_queued(&primary_conn, p_queued.load());
+                            let p_closed =
+                                primary_conn.close_reason().is_some() || p_tx.is_closed();
+                            let p_stalled =
+                                p_closed || ps.stall_ms >= sec_stall_blackhole_ms(ps.rtt_ms);
+                            if !primary_blackholed && p_stalled {
+                                if let Some(s_idx) = pick_best_live_secondary(&secs) {
+                                    p_stats.record_high_loss_eviction();
+                                    let rescued = drain_primary_rescue_to_sec(
+                                        &mut p_recent_sent,
+                                        &mut secs[s_idx],
+                                    )
+                                    .await;
+                                    let _ = secs[s_idx]
+                                        .tx
+                                        .send(QueuedFrame::new(
+                                            StripeFrame::Eof { seq },
+                                            secs[s_idx].queued.clone(),
+                                        ))
+                                        .await;
+                                    primary_blackholed = true;
+                                    eprintln!(
+                                        "INFO mp-stripe eof-rescue primary (uid={} reason={} rescued={})",
+                                        uid,
+                                        if p_closed { "primary_closed" } else { "stall_blackhole" },
+                                        rescued
+                                    );
+                                    break;
+                                }
+                            }
+
+                            let mut any_in_flight =
+                                !primary_blackholed && (ps.bytes_in_flight > 0 || ps.unsent_bytes > 0);
                             let mut i = 0;
                             while i < secs.len() {
                                 let ss = secs[i]
@@ -1581,7 +1837,7 @@ pub async fn relay_bidi_mp_server(
                                     .snapshot_with_local_queued(&secs[i].peer.conn, secs[i].queued.load());
                                 let closed = secs[i].peer.conn.close_reason().is_some();
                                 let stalled = ss.stall_ms >= sec_stall_blackhole_ms(ss.rtt_ms);
-                                if closed || stalled {
+                                if (closed || stalled) && !primary_blackholed && !p_closed {
                                     let mut old = secs.swap_remove(i);
                                     if stalled {
                                         old.peer.stats.record_high_loss_eviction();
@@ -1623,9 +1879,6 @@ pub async fn relay_bidi_mp_server(
                             tokio::time::sleep(Duration::from_millis(50)).await;
                         }
                     }
-                    let _ = p_tx
-                        .send(QueuedFrame::new(StripeFrame::Eof { seq }, p_queued.clone()))
-                        .await;
                     break;
                 }
                 Ok(_) => {
@@ -1648,11 +1901,13 @@ pub async fn relay_bidi_mp_server(
                     //   while 4+ thread Speedtest yields to zero-overhead per-stream scheduling.
                     let group_lanes = group_id.map_or(1, |gid| registry.group_lane_count(gid).max(1));
                     let yield_at = group_lanes.clamp(2, 4);
-                    let allow_stripe = group_id
-                        .map_or(true, |gid| registry.active_bulk_count(gid) < yield_at);
+                    let allow_stripe = primary_blackholed
+                        || group_id
+                            .map_or(true, |gid| registry.active_bulk_count(gid) < yield_at);
 
                     // Periodically admit any healthy sibling lanes not yet attached to this flow.
-                    let can_try_sec = allow_stripe
+                    let can_try_sec = !primary_blackholed
+                        && allow_stripe
                         && total_bytes >= STRIPE_ACTIVATE_BYTES
                         && secs.len() + 1 < group_lanes
                         && last_sec_try
@@ -1697,59 +1952,20 @@ pub async fn relay_bidi_mp_server(
                                     // One-sided RTT admission: never reject a sibling that is
                                     // faster than a currently bloated primary lane.
                                     if ss.rtt_ms <= fastest_rtt + eff_open_diff {
-                                        if let Ok(mut uni) = sib.conn.open_uni().await {
-                                            let _ = uni.set_priority(PRIO_BULK);
-                                            let mut hdr = [0u8; 9];
-                                            hdr[0] = UNI_STRIPE_MAGIC;
-                                            hdr[1..9].copy_from_slice(&uid.to_be_bytes());
-                                            if uni.write_all(&hdr).await.is_ok() {
-                                                let (s_tx, mut s_rx) =
-                                                    mpsc::channel::<QueuedFrame>(PATH_CHANNEL_CAP);
-                                                let cancelled_s = stream_cancelled.clone();
-                                                let task = tokio::spawn(async move {
-                                                    let mut hdr_slab =
-                                                        BytesMut::with_capacity(HDR_SLAB_CAP);
-                                                    while let Some(qf) = s_rx.recv().await {
-                                                        if cancelled_s.load(Ordering::Relaxed) {
-                                                            let _ = uni.reset(VarInt::from_u32(0));
-                                                            return;
-                                                        }
-                                                        let res = write_stripe_frame(
-                                                            &mut uni,
-                                                            &qf.frame,
-                                                            &mut hdr_slab,
-                                                        )
-                                                        .await;
-                                                        drop(qf);
-                                                        if res.is_err() {
-                                                            return;
-                                                        }
-                                                    }
-                                                    if cancelled_s.load(Ordering::Relaxed) {
-                                                        let _ = uni.reset(VarInt::from_u32(0));
-                                                    } else {
-                                                        let _ = uni.finish();
-                                                    }
-                                                });
-                                                secs.push(SecHandle {
-                                                    peer: sib,
-                                                    queued: StreamLaneQueue::new(),
-                                                    tx: s_tx,
-                                                    task,
-                                                    loss_bad_since: None,
-                                                    rtt_bad_since: None,
-                                                    recent_sent: RecentSentRing::new(),
-                                                });
-                                                eprintln!(
-                                                    "INFO mp-stripe opened secondary (uid={} lanes={}/{} p_rtt={:.0}ms s_rtt={:.0}ms loss={:.1}%)",
-                                                    uid,
-                                                    secs.len() + 1,
-                                                    group_lanes,
-                                                    ps.rtt_ms,
-                                                    ss.rtt_ms,
-                                                    ss.loss_rate * 100.0
-                                                );
-                                            }
+                                        if let Some(handle) =
+                                            open_secondary_lane(sib, uid, stream_cancelled.clone())
+                                                .await
+                                        {
+                                            secs.push(handle);
+                                            eprintln!(
+                                                "INFO mp-stripe opened secondary (uid={} lanes={}/{} p_rtt={:.0}ms s_rtt={:.0}ms loss={:.1}%)",
+                                                uid,
+                                                secs.len() + 1,
+                                                group_lanes,
+                                                ps.rtt_ms,
+                                                ss.rtt_ms,
+                                                ss.loss_rate * 100.0
+                                            );
                                         }
                                     }
                                 }
@@ -1760,29 +1976,93 @@ pub async fn relay_bidi_mp_server(
                     let frame = StripeFrame::Chunk { seq, data: chunk };
                     seq += 1;
 
+                    // Proactive primary-blackhole check even when single-lane (`secs.is_empty()`):
+                    // emergency-open a healthy sibling and rescue trapped primary frames in ~1.2-2.5s.
+                    if secs.is_empty()
+                        && !primary_blackholed
+                        && !stream_cancelled.load(Ordering::Relaxed)
+                    {
+                        let ps_chk =
+                            p_stats.snapshot_with_local_queued(&primary_conn, p_queued.load());
+                        let p_closed =
+                            primary_conn.close_reason().is_some() || p_tx.is_closed();
+                        if p_closed || ps_chk.stall_ms >= sec_stall_blackhole_ms(ps_chk.rtt_ms) {
+                            if let Some(gid) = group_id {
+                                if let Some(mut h) = try_open_emergency_secondary(
+                                    gid,
+                                    primary_conn.stable_id(),
+                                    uid,
+                                    &registry,
+                                    &secs,
+                                    &stream_cancelled,
+                                )
+                                .await
+                                {
+                                    p_stats.record_high_loss_eviction();
+                                    let rescued =
+                                        drain_primary_rescue_to_sec(&mut p_recent_sent, &mut h)
+                                            .await;
+                                    primary_blackholed = true;
+                                    eprintln!(
+                                        "INFO mp-stripe rescued primary onto secondary (uid={} reason={} rescued={} lanes=1/{})",
+                                        uid,
+                                        if p_closed { "primary_closed" } else { "stall_blackhole" },
+                                        rescued,
+                                        group_lanes
+                                    );
+                                    secs.push(h);
+                                }
+                            }
+                        }
+                    }
+
                     if !secs.is_empty() {
                         let mut frame_opt = Some(frame);
                         let mut primary_dead = false;
                         'dispatch: loop {
-                            if primary_conn.close_reason().is_some()
-                                || p_tx.is_closed()
-                                || stream_cancelled.load(Ordering::Relaxed)
-                            {
+                            if stream_cancelled.load(Ordering::Relaxed) {
                                 primary_dead = true;
                                 break 'dispatch;
                             }
                             let ps = p_stats
                                 .snapshot_with_local_queued(&primary_conn, p_queued.load());
+                            let p_closed =
+                                primary_conn.close_reason().is_some() || p_tx.is_closed();
+                            let p_stalled =
+                                p_closed || ps.stall_ms >= sec_stall_blackhole_ms(ps.rtt_ms);
+
+                            // Symmetric primary blackhole/closure rescue onto healthy secondary:
+                            if !primary_blackholed && p_stalled {
+                                if let Some(s_idx) = pick_best_live_secondary(&secs) {
+                                    p_stats.record_high_loss_eviction();
+                                    let rescued = drain_primary_rescue_to_sec(
+                                        &mut p_recent_sent,
+                                        &mut secs[s_idx],
+                                    )
+                                    .await;
+                                    primary_blackholed = true;
+                                    eprintln!(
+                                        "INFO mp-stripe rescued primary onto secondary (uid={} reason={} rescued={} lanes={}/{})",
+                                        uid,
+                                        if p_closed { "primary_closed" } else { "stall_blackhole" },
+                                        rescued,
+                                        secs.len(),
+                                        group_lanes
+                                    );
+                                } else if p_closed {
+                                    primary_dead = true;
+                                    break 'dispatch;
+                                }
+                            }
+
                             let mut sec_snaps: Vec<ServerPathSnapshot> =
                                 Vec::with_capacity(secs.len());
-                            // Only healthy (low-loss) lanes anchor `fastest_rtt`, so a dying
-                            // high-loss lane about to be evicted cannot pull down the baseline
-                            // and trigger false `high_rtt` evictions of clean 0%-loss siblings.
-                            let mut fastest_rtt = if ps.loss_rate <= MAX_KEEP_LOSS_RATE {
-                                ps.rtt_ms
-                            } else {
-                                f64::INFINITY
-                            };
+                            let mut fastest_rtt =
+                                if !primary_blackholed && ps.loss_rate <= MAX_KEEP_LOSS_RATE {
+                                    ps.rtt_ms
+                                } else {
+                                    f64::INFINITY
+                                };
                             for s in &secs {
                                 let ss = s
                                     .peer
@@ -1794,30 +2074,35 @@ pub async fn relay_bidi_mp_server(
                                 sec_snaps.push(ss);
                             }
                             if !fastest_rtt.is_finite() {
-                                fastest_rtt = ps.rtt_ms;
+                                fastest_rtt = sec_snaps
+                                    .iter()
+                                    .map(|s| s.rtt_ms)
+                                    .fold(f64::INFINITY, f64::min)
+                                    .min(ps.rtt_ms);
                             }
 
                             // Evict closed, multi-bulk-yielding, lossy, or severely bloated secondary lanes.
-                            // One-sided RTT eviction: a faster secondary relieving a congested primary
-                            // is NEVER evicted.
+                            // Never evict the sole surviving secondary when primary is blackholed.
                             let open_diff = max_sibling_rtt_diff_ms();
                             let eff_open_diff = open_diff.max(fastest_rtt * 0.40);
-                            let cur_allow_stripe = group_id
-                                .map_or(true, |gid| registry.active_bulk_count(gid) < yield_at);
+                            let cur_allow_stripe = primary_blackholed
+                                || group_id
+                                    .map_or(true, |gid| registry.active_bulk_count(gid) < yield_at);
                             let mut i = 0;
                             while i < secs.len() {
                                 let ss = sec_snaps[i];
                                 let conn_closed = secs[i].peer.conn.close_reason().is_some();
                                 let stall_drop = ss.stall_ms >= sec_stall_blackhole_ms(ss.rtt_ms);
-                                let loss_bad =
-                                    should_evict_secondary_for_loss(ps.loss_rate, ss.loss_rate);
+                                let sole_survivor = primary_blackholed && secs.len() == 1;
+                                let loss_bad = !sole_survivor
+                                    && should_evict_secondary_for_loss(ps.loss_rate, ss.loss_rate);
                                 let rtt_limit = sibling_rtt_evict_limit_ms(
                                     fastest_rtt,
                                     open_diff,
                                     eff_open_diff,
                                     &ss,
                                 );
-                                let rtt_bad = ss.rtt_ms > rtt_limit;
+                                let rtt_bad = !sole_survivor && ss.rtt_ms > rtt_limit;
 
                                 let loss_drop = if loss_bad {
                                     let since = *secs[i]
@@ -1867,16 +2152,16 @@ pub async fn relay_bidi_mp_server(
                                             String::new()
                                         };
 
-                                    // Speculative duplicate rescue onto primary when a secondary
-                                    // drops due to silent blackhole, closure, or sudden high loss,
-                                    // clearing client reorder HoL stalls in 1 primary RTT.
                                     let mut rescued = 0usize;
                                     let should_rescue = match reason {
                                         "stall_blackhole" | "sibling_closed" => true,
-                                        "high_loss" => ps.loss_rate <= MAX_KEEP_LOSS_RATE,
+                                        "high_loss" => {
+                                            !primary_blackholed
+                                                && ps.loss_rate <= MAX_KEEP_LOSS_RATE
+                                        }
                                         _ => false,
                                     };
-                                    if should_rescue && primary_conn.close_reason().is_none() {
+                                    if should_rescue && !primary_blackholed && !p_closed {
                                         let rescue_age = if reason == "stall_blackhole"
                                             || reason == "sibling_closed"
                                         {
@@ -1909,7 +2194,7 @@ pub async fn relay_bidi_mp_server(
                                         "INFO mp-stripe dropped secondary (uid={} reason={} lanes={}/{} p_rtt={:.0}ms s_rtt={:.0}ms loss={:.1}% spurious={}{}{})",
                                         uid,
                                         reason,
-                                        secs.len() + 1,
+                                        secs.len() + usize::from(!primary_blackholed),
                                         group_lanes,
                                         ps.rtt_ms,
                                         ss.rtt_ms,
@@ -1931,32 +2216,75 @@ pub async fn relay_bidi_mp_server(
                             }
 
                             if secs.is_empty() {
+                                if primary_blackholed || p_closed {
+                                    primary_dead = true;
+                                    break 'dispatch;
+                                }
                                 let f = frame_opt.take().unwrap();
+                                let rescue_copy = f.clone();
                                 if p_tx
                                     .send(QueuedFrame::new(f, p_queued.clone()))
                                     .await
                                     .is_err()
                                 {
                                     primary_dead = true;
+                                } else if group_id.is_some() {
+                                    let target_bytes = (ps.bytes_in_flight as usize)
+                                        .saturating_add(ps.unsent_bytes)
+                                        .saturating_add(1024 * 1024);
+                                    p_recent_sent.push(
+                                        rescue_copy,
+                                        len,
+                                        Instant::now(),
+                                        target_bytes,
+                                        Duration::from_secs(RESCUE_MAX_AGE_SECS),
+                                    );
                                 }
                                 break 'dispatch;
                             }
 
                             let mut cands: Vec<(ServerPathSnapshot, bool)> =
                                 Vec::with_capacity(secs.len() + 1);
-                            cands.push((ps, p_tx.capacity() > 0));
+                            cands.push((ps, !primary_blackholed && !p_closed && p_tx.capacity() > 0));
                             for (idx, ss) in sec_snaps.iter().enumerate() {
                                 cands.push((*ss, secs[idx].tx.capacity() > 0));
                             }
                             if let Some(chosen) = pick_best_stripe_lane(&cands, len) {
                                 let f = frame_opt.take().unwrap();
                                 if chosen == 0 {
-                                    if p_tx
-                                        .send(QueuedFrame::new(f, p_queued.clone()))
-                                        .await
-                                        .is_err()
+                                    let rescue_copy = f.clone();
+                                    if let Err(send_err) =
+                                        p_tx.send(QueuedFrame::new(f, p_queued.clone())).await
                                     {
+                                        if !stream_cancelled.load(Ordering::Relaxed) {
+                                            if let Some(s_idx) = pick_best_live_secondary(&secs) {
+                                                p_stats.record_high_loss_eviction();
+                                                let rescued = drain_primary_rescue_to_sec(
+                                                    &mut p_recent_sent,
+                                                    &mut secs[s_idx],
+                                                )
+                                                .await;
+                                                primary_blackholed = true;
+                                                eprintln!(
+                                                    "INFO mp-stripe rescued primary onto secondary (uid={} reason=primary_closed rescued={} lanes={}/{})",
+                                                    uid, rescued, secs.len(), group_lanes
+                                                );
+                                                frame_opt = Some(send_err.0.into_frame());
+                                                continue 'dispatch;
+                                            }
+                                        }
                                         primary_dead = true;
+                                    } else if group_id.is_some() {
+                                        let target_bytes = (ps.bytes_in_flight as usize)
+                                            .saturating_add(ps.unsent_bytes)
+                                            .saturating_add(1024 * 1024);
+                                        p_recent_sent.push(
+                                            rescue_copy,
+                                            len,
+                                            Instant::now(),
+                                            target_bytes,
+                                            Duration::from_secs(RESCUE_MAX_AGE_SECS),
+                                        );
                                     }
                                     break 'dispatch;
                                 } else {
@@ -1965,14 +2293,15 @@ pub async fn relay_bidi_mp_server(
                                     let sec_snap = sec_snaps[s_idx];
                                     let qf = QueuedFrame::new(f, secs[s_idx].queued.clone());
                                     if let Err(send_err) = secs[s_idx].tx.send(qf).await {
-                                        // Secondary failed mid-stream: rescue recent frames & resend on primary!
                                         let recovered = send_err.0.into_frame();
                                         let mut old = secs.swap_remove(s_idx);
                                         drop(old.tx);
                                         tokio::spawn(async move {
                                             let _ = old.task.await;
                                         });
-                                        if primary_conn.close_reason().is_none() && !p_tx.is_closed()
+                                        if !primary_blackholed
+                                            && primary_conn.close_reason().is_none()
+                                            && !p_tx.is_closed()
                                         {
                                             let rescue_age =
                                                 Duration::from_secs(RESCUE_MAX_AGE_SECS);
@@ -1989,21 +2318,25 @@ pub async fn relay_bidi_mp_server(
                                                     break;
                                                 }
                                             }
-                                        }
-                                        if !primary_dead {
-                                            if p_tx
-                                                .send(QueuedFrame::new(recovered, p_queued.clone()))
-                                                .await
-                                                .is_err()
+                                            if !primary_dead
+                                                && p_tx
+                                                    .send(QueuedFrame::new(
+                                                        recovered,
+                                                        p_queued.clone(),
+                                                    ))
+                                                    .await
+                                                    .is_err()
                                             {
                                                 primary_dead = true;
                                             }
+                                        } else if !secs.is_empty() {
+                                            frame_opt = Some(recovered);
+                                            continue 'dispatch;
+                                        } else {
+                                            primary_dead = true;
                                         }
                                         break 'dispatch;
                                     } else {
-                                        // Size zero-copy rescue ring to cover all currently unacked
-                                        // bytes on this secondary (`in_flight + unsent + 1 MiB`) so
-                                        // even a 100% silent blackhole rescues every trapped frame.
                                         let target_bytes = (sec_snap.bytes_in_flight as usize)
                                             .saturating_add(sec_snap.unsent_bytes)
                                             .saturating_add(1024 * 1024);
@@ -2032,21 +2365,58 @@ pub async fn relay_bidi_mp_server(
                         // Single-lane bulk pacing: once past the 256 KiB interactive threshold,
                         // honor the same JIT unsent-buffer cap (~45ms..2 MiB) used by multi-lane
                         // striping so single-lane bulk flows never stuff 16 MiB into SendBuffer.
-                        // Uses ONLY this stream's `p_queued` + QUIC's wire-ready `unsent_stream_bytes`
-                        // so paused sibling streams blocked on `MAX_STREAM_DATA` cannot poison it.
+                        // Also watches for primary silent blackhole to emergency-rescue onto a
+                        // healthy sibling without waiting for the 8s heartbeat timeout.
+                        let mut emergency_rescued = false;
                         if total_bytes >= STRIPE_ACTIVATE_BYTES {
                             loop {
-                                if primary_conn.close_reason().is_some()
-                                    || p_tx.is_closed()
-                                    || stream_cancelled.load(Ordering::Relaxed)
-                                {
+                                if stream_cancelled.load(Ordering::Relaxed) {
                                     stream_aborted = true;
                                     break;
                                 }
-                                if p_stats
-                                    .snapshot_with_local_queued(&primary_conn, p_queued.load())
-                                    .has_unsent_headroom()
-                                {
+                                let ps = p_stats.snapshot_with_local_queued(
+                                    &primary_conn,
+                                    p_queued.load(),
+                                );
+                                let p_closed =
+                                    primary_conn.close_reason().is_some() || p_tx.is_closed();
+                                if p_closed || ps.stall_ms >= sec_stall_blackhole_ms(ps.rtt_ms) {
+                                    if let Some(gid) = group_id {
+                                        if let Some(mut h) = try_open_emergency_secondary(
+                                            gid,
+                                            primary_conn.stable_id(),
+                                            uid,
+                                            &registry,
+                                            &secs,
+                                            &stream_cancelled,
+                                        )
+                                        .await
+                                        {
+                                            p_stats.record_high_loss_eviction();
+                                            let rescued = drain_primary_rescue_to_sec(
+                                                &mut p_recent_sent,
+                                                &mut h,
+                                            )
+                                            .await;
+                                            primary_blackholed = true;
+                                            eprintln!(
+                                                "INFO mp-stripe rescued primary onto secondary (uid={} reason={} rescued={} lanes=1/{})",
+                                                uid,
+                                                if p_closed { "primary_closed" } else { "stall_blackhole" },
+                                                rescued,
+                                                group_lanes
+                                            );
+                                            secs.push(h);
+                                            emergency_rescued = true;
+                                            break;
+                                        }
+                                    }
+                                    if p_closed {
+                                        stream_aborted = true;
+                                        break;
+                                    }
+                                }
+                                if ps.has_unsent_headroom() {
                                     break;
                                 }
                                 tokio::time::sleep(Duration::from_millis(PACING_SLEEP_MS)).await;
@@ -2055,13 +2425,54 @@ pub async fn relay_bidi_mp_server(
                                 break;
                             }
                         }
-                        if p_tx
-                            .send(QueuedFrame::new(frame, p_queued.clone()))
-                            .await
-                            .is_err()
-                        {
-                            stream_aborted = true;
-                            break;
+                        if emergency_rescued {
+                            let rescue_copy = frame.clone();
+                            if secs[0]
+                                .tx
+                                .send(QueuedFrame::new(frame, secs[0].queued.clone()))
+                                .await
+                                .is_err()
+                            {
+                                stream_aborted = true;
+                                break;
+                            }
+                            let ss = secs[0]
+                                .peer
+                                .stats
+                                .snapshot_with_local_queued(&secs[0].peer.conn, secs[0].queued.load());
+                            let target_bytes = (ss.bytes_in_flight as usize)
+                                .saturating_add(ss.unsent_bytes)
+                                .saturating_add(1024 * 1024);
+                            secs[0].recent_sent.push(
+                                rescue_copy,
+                                len,
+                                Instant::now(),
+                                target_bytes,
+                                Duration::from_secs(RESCUE_MAX_AGE_SECS),
+                            );
+                        } else {
+                            let rescue_copy = frame.clone();
+                            let ps =
+                                p_stats.snapshot_with_local_queued(&primary_conn, p_queued.load());
+                            if p_tx
+                                .send(QueuedFrame::new(frame, p_queued.clone()))
+                                .await
+                                .is_err()
+                            {
+                                stream_aborted = true;
+                                break;
+                            } else if group_id.is_some() {
+                                let target_bytes = (ps.bytes_in_flight as usize)
+                                    .saturating_add(ps.unsent_bytes)
+                                    .saturating_add(1024 * 1024);
+                                p_recent_sent.push(
+                                    rescue_copy,
+                                    len,
+                                    Instant::now(),
+                                    target_bytes,
+                                    Duration::from_secs(RESCUE_MAX_AGE_SECS),
+                                );
+                            }
                         }
                     }
                 }
@@ -2588,5 +2999,57 @@ mod tests {
         assert_eq!(w.out, expected);
         // 120 bytes / 7 bytes per call = 18 calls (proving vectored batching worked)
         assert_eq!(w.calls, 18);
+    }
+
+    #[test]
+    fn symmetric_primary_rescue_handles_duplicate_chunks_and_duplicate_eof() {
+        let mut rb = ReorderBuffer::new();
+        let now = Instant::now();
+        let mut p_ring = RecentSentRing::new();
+
+        // Simulate primary sending seq 0, 2, 4 while secondary delivered seq 1, 3.
+        // Primary delivers seq 0, then blackholes before seq 2 and 4 reach client.
+        let c0 = StripeFrame::Chunk { seq: 0, data: Bytes::from_static(b"P0") };
+        let c2 = StripeFrame::Chunk { seq: 2, data: Bytes::from_static(b"P2") };
+        let c4 = StripeFrame::Chunk { seq: 4, data: Bytes::from_static(b"P4") };
+        for (f, sz) in [(c0.clone(), 2), (c2.clone(), 2), (c4.clone(), 2)] {
+            p_ring.push(f, sz, now, 1024 * 1024, Duration::from_secs(RESCUE_MAX_AGE_SECS));
+        }
+
+        let (r, eof) = rb.push(c0).unwrap();
+        assert_eq!(r, vec![Bytes::from_static(b"P0")]);
+        assert!(!eof);
+        let (r, eof) = rb.push(StripeFrame::Chunk { seq: 1, data: Bytes::from_static(b"S1") }).unwrap();
+        assert_eq!(r, vec![Bytes::from_static(b"S1")]);
+        assert!(!eof);
+        let (r, eof) = rb.push(StripeFrame::Chunk { seq: 3, data: Bytes::from_static(b"S3") }).unwrap();
+        assert!(r.is_empty());
+        assert!(!eof);
+
+        // Duplicate EOF arrived early via primary before primary died, then secondary
+        // carries rescued frames (including already-delivered P0) + rescued EOF(5).
+        let (r, eof) = rb.push(StripeFrame::Eof { seq: 5 }).unwrap();
+        assert!(r.is_empty());
+        assert!(!eof);
+
+        let mut out = Vec::new();
+        let mut reached_eof = false;
+        for (rf, _) in p_ring.drain_frames(now, Duration::from_secs(RESCUE_MAX_AGE_SECS)) {
+            let (ready, e) = rb.push(rf).unwrap();
+            out.extend(ready);
+            reached_eof |= e;
+        }
+        // Duplicate EOF sent on secondary must remain idempotent
+        let (r_eof, e_eof) = rb.push(StripeFrame::Eof { seq: 5 }).unwrap();
+        assert!(r_eof.is_empty());
+        assert!(reached_eof && e_eof);
+        assert_eq!(
+            out,
+            vec![
+                Bytes::from_static(b"P2"),
+                Bytes::from_static(b"S3"),
+                Bytes::from_static(b"P4"),
+            ]
+        );
     }
 }

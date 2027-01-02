@@ -1111,7 +1111,7 @@
      }
 --- a/src/congestion/bbr/bw_estimation.rs
 +++ b/src/congestion/bbr/bw_estimation.rs
-@@ -3,76 +3,186 @@
+@@ -3,76 +3,187 @@
  use super::min_max::MinMax;
  use crate::{Duration, Instant};
  
@@ -1239,6 +1239,7 @@
 +        is_draining: bool,
 +        high_loss: bool,
 +        policer_loss: bool,
++        shallow_congestive: bool,
 +        min_rtt: Duration,
 +        srtt: Duration,
 +        rtt_var: Duration,
@@ -1345,7 +1346,7 @@
 +                self.high_bloat_low_bw_strikes = 0;
 +            }
 +
-+            let allow_downward = (!app_limited && !is_draining && (queue_inflated || policer_loss))
++            let allow_downward = (!app_limited && !is_draining && (queue_inflated || policer_loss || shallow_congestive))
 +                && delivered >= 32 * 1024;
 +            if bandwidth > cur_max || allow_downward {
 +                self.max_filter.update_max(current_round, bandwidth);
@@ -1355,7 +1356,7 @@
      }
  
      pub(crate) fn get_estimate(&self) -> u64 {
-@@ -84,8 +194,8 @@
+@@ -84,8 +195,8 @@
          if window_duration_ns == 0 {
              return None;
          }
@@ -1366,7 +1367,7 @@
          Some(bytes_per_second)
      }
  }
-@@ -99,3 +209,72 @@
+@@ -99,3 +210,75 @@
          )
      }
  }
@@ -1386,6 +1387,7 @@
 +            est.end_acks(
 +                now,
 +                i,
++                false,
 +                false,
 +                false,
 +                false,
@@ -1413,6 +1415,7 @@
 +                false,
 +                false,
 +                false,
++                false,
 +                min_rtt,
 +                min_rtt,
 +                Duration::from_millis(2),
@@ -1428,6 +1431,7 @@
 +                now,
 +                2 + i,
 +                true,
++                false,
 +                false,
 +                false,
 +                false,
@@ -1507,7 +1511,7 @@
      exiting_quiescence: bool,
      pacing_rate: u64,
      max_acked_packet_number: u64,
-@@ -56,12 +67,15 @@
+@@ -56,12 +67,20 @@
      round_count: u64,
      bw_at_last_round: u64,
      round_wo_bw_gain: u64,
@@ -1515,6 +1519,11 @@
 +    round_lost_bytes: u64,
 +    probe_up_bw: u64,
 +    probe_up_rounds: u8,
++    inflight_hi: u64,
++    last_hi_cut_round: u64,
++    probe_up_had_loss: bool,
++    cruise_loss_bps: u64,
++    cruise_rounds_sampled: u32,
      ack_aggregation: AckAggregationState,
      random_number_generator: Pcg32,
  }
@@ -1524,7 +1533,7 @@
      pub fn new(config: Arc<BbrConfig>, current_mtu: u16) -> Self {
          let initial_window = config.initial_window;
          Self {
-@@ -71,14 +85,12 @@
+@@ -71,14 +90,12 @@
              acked_bytes: 0,
              mode: Mode::Startup,
              loss_state: Default::default(),
@@ -1542,7 +1551,7 @@
              last_cycle_start: None,
              current_cycle_offset: 0,
              init_cwnd: initial_window,
-@@ -86,7 +98,9 @@
+@@ -86,7 +103,9 @@
              prev_in_flight_count: 0,
              exit_probe_rtt_at: None,
              probe_rtt_last_started_at: None,
@@ -1553,7 +1562,7 @@
              exiting_quiescence: false,
              pacing_rate: 0,
              max_acked_packet_number: 0,
-@@ -97,6 +111,10 @@
+@@ -97,6 +116,15 @@
              round_count: 0,
              bw_at_last_round: 0,
              round_wo_bw_gain: 0,
@@ -1561,10 +1570,15 @@
 +            round_lost_bytes: 0,
 +            probe_up_bw: 0,
 +            probe_up_rounds: 0,
++            inflight_hi: u64::MAX,
++            last_hi_cut_round: u64::MAX,
++            probe_up_had_loss: false,
++            cruise_loss_bps: 0,
++            cruise_rounds_sampled: 0,
              ack_aggregation: AckAggregationState::default(),
              random_number_generator: Pcg32::from_rng(&mut rand::rng()),
          }
-@@ -104,51 +122,41 @@
+@@ -104,51 +132,42 @@
  
      fn enter_startup_mode(&mut self) {
          self.mode = Mode::Startup;
@@ -1599,6 +1613,7 @@
 +        self.pacing_gain = PACING_GAIN[rand_index as usize];
 +        self.probe_up_bw = self.max_bandwidth.get_estimate();
 +        self.probe_up_rounds = 0;
++        self.probe_up_had_loss = false;
 +    }
 +
 +    fn update_recovery_state(&mut self, is_round_start: bool, congestive: bool) {
@@ -1629,7 +1644,7 @@
                      self.recovery_state = RecoveryState::NotInRecovery;
                  }
              }
-@@ -156,66 +164,92 @@
+@@ -156,66 +175,109 @@
          }
      }
  
@@ -1710,6 +1725,22 @@
 +        }
 +
 +        if should_advance {
++            let exiting_probe_up = self.pacing_gain > GAIN_UNIT;
++            if exiting_probe_up {
++                if !self.probe_up_had_loss && !congestive && self.inflight_hi < u64::MAX {
++                    // AIMD-tilted lift: fixed floor (64 * MTU) gives starved smaller flows
++                    // faster relative recovery than dominant flows, converging to 50/50
++                    // fairness on 0.25 BDP shallow buffers without periodic bursts.
++                    let add = (self.inflight_hi / 16).max(self.current_mtu.saturating_mul(96));
++                    let lifted = self.inflight_hi.saturating_add(add);
++                    if lifted >= self.get_target_cwnd(CWND_GAIN) {
++                        self.inflight_hi = u64::MAX;
++                    } else {
++                        self.inflight_hi = lifted.max(self.min_cwnd);
++                    }
++                }
++                self.probe_up_had_loss = false;
++            }
 +            self.current_cycle_offset =
 +                (self.current_cycle_offset + 1) % PACING_GAIN.len() as u8;
              self.last_cycle_start = Some(now);
@@ -1730,6 +1761,7 @@
 +            if self.current_cycle_offset == 0 {
 +                self.probe_up_bw = self.max_bandwidth.get_estimate();
 +                self.probe_up_rounds = 0;
++                self.probe_up_had_loss = false;
 +            }
          }
      }
@@ -1761,7 +1793,7 @@
      }
  
      fn maybe_enter_or_exit_probe_rtt(
-@@ -228,9 +262,7 @@
+@@ -228,9 +290,7 @@
          let min_rtt_expired = self.is_min_rtt_expired(now, app_limited);
          if min_rtt_expired && !self.exiting_quiescence && self.mode != Mode::ProbeRtt {
              self.mode = Mode::ProbeRtt;
@@ -1772,7 +1804,7 @@
              self.exit_probe_rtt_at = None;
              self.probe_rtt_last_started_at = Some(now);
          }
-@@ -238,16 +270,17 @@
+@@ -238,16 +298,17 @@
          if self.mode == Mode::ProbeRtt {
              match self.exit_probe_rtt_at {
                  None => {
@@ -1794,7 +1826,7 @@
                      if !self.is_at_full_bandwidth {
                          self.enter_startup_mode();
                      } else {
-@@ -261,22 +294,20 @@
+@@ -261,22 +322,20 @@
          self.exiting_quiescence = false;
      }
  
@@ -1824,7 +1856,7 @@
          }
          self.min_cwnd
      }
-@@ -284,25 +315,27 @@
+@@ -284,25 +343,27 @@
      fn calculate_pacing_rate(&mut self) {
          let bw = self.max_bandwidth.get_estimate();
          if bw == 0 {
@@ -1864,7 +1896,7 @@
          }
      }
  
-@@ -312,89 +345,66 @@
+@@ -312,89 +373,75 @@
          }
          let mut target_window = self.get_target_cwnd(self.cwnd_gain);
          if self.is_at_full_bandwidth {
@@ -1898,6 +1930,15 @@
 +            self.cwnd = target_window
 +                .min(self.cwnd.saturating_add(bytes_acked))
 +                .max(self.cwnd);
++        }
++        if self.inflight_hi < u64::MAX {
++            let hi_cap = if self.pacing_gain > GAIN_UNIT {
++                let probe_add = (self.inflight_hi / 16).max(self.current_mtu.saturating_mul(96));
++                self.inflight_hi.saturating_add(probe_add)
++            } else {
++                self.inflight_hi
++            };
++            self.cwnd = self.cwnd.min(hi_cap);
 +        }
 +        self.cwnd = self.cwnd.max(self.min_cwnd);
      }
@@ -1979,7 +2020,7 @@
      }
  
      fn on_ack(
-@@ -402,14 +412,22 @@
+@@ -402,14 +449,22 @@
          now: Instant,
          sent: Instant,
          bytes: u64,
@@ -2008,7 +2049,7 @@
          }
      }
  
-@@ -427,7 +445,6 @@
+@@ -427,7 +482,6 @@
              self.round_count,
              self.max_bandwidth.get_estimate(),
          );
@@ -2016,9 +2057,32 @@
          if let Some(largest_acked_packet) = largest_packet_num_acked {
              self.max_acked_packet_number = largest_acked_packet;
          }
-@@ -438,14 +455,60 @@
+@@ -437,15 +491,131 @@
+             is_round_start =
                  self.max_acked_packet_number > self.current_round_trip_end_packet_number;
              if is_round_start {
++                // Calibrate background random-loss baseline on completed Cruise rounds
++                // (pacing_gain == 1.0, non-app-limited, sufficient sample) so uniform
++                // cross-border random loss (3-10%) never trips shallow-buffer inflight_hi.
++                if self.mode == Mode::ProbeBw
++                    && self.pacing_gain == GAIN_UNIT
++                    && !app_limited
++                    && self.round_acked_bytes >= self.current_mtu * 40
++                {
++                    let total_round = self
++                        .round_acked_bytes
++                        .saturating_add(self.round_lost_bytes)
++                        .max(1);
++                    let sample_bps =
++                        (self.round_lost_bytes.saturating_mul(10_000) / total_round).min(10_000);
++                    if self.cruise_rounds_sampled == 0 {
++                        self.cruise_loss_bps = sample_bps;
++                    } else {
++                        self.cruise_loss_bps =
++                            (self.cruise_loss_bps.saturating_mul(3) + sample_bps) / 4;
++                    }
++                    self.cruise_rounds_sampled = self.cruise_rounds_sampled.saturating_add(1);
++                }
                  self.current_round_trip_end_packet_number = self.max_sent_packet_number;
 -                self.round_count += 1;
 -            }
@@ -2040,10 +2104,38 @@
 +        let high_loss = self.loss_state.has_losses()
 +            && self.round_lost_bytes.saturating_mul(50) > denom;
 +        let policer_min_sample = (in_flight / 2).max(self.current_mtu * 40);
++        // Hard zero-queue ISP policer (>20% loss in round, immune to 8-10% random wire loss).
 +        let policer_loss = self.loss_state.has_losses()
 +            && self.round_acked_bytes.saturating_add(self.round_lost_bytes) >= policer_min_sample
 +            && self.round_lost_bytes.saturating_mul(4)
 +                > self.round_acked_bytes.max(self.current_mtu * 40);
++
++        // Shallow-buffer tail-drop signal (active in ProbeBw after Cruise calibration):
++        // requires BOTH measurable queue buildup AND a loss surge strictly above the
++        // calibrated Cruise random-loss baseline (> max(2x baseline, baseline + 3%) and > 2.5%),
++        // eliminating false triggers on 3-10% uniform random cross-border loss while catching
++        // 0.25 BDP shallow-buffer overflows.
++        let shallow_delta = (self.min_rtt / 8)
++            .clamp(Duration::from_millis(8), Duration::from_millis(30))
++            .max(self.rtt_var.saturating_mul(2));
++        let queue_nonzero =
++            !self.min_rtt.is_zero() && self.last_rtt > self.min_rtt.saturating_add(shallow_delta);
++        let total_cur = self
++            .round_acked_bytes
++            .saturating_add(self.round_lost_bytes)
++            .max(self.current_mtu * 50);
++        let cur_loss_bps = self.round_lost_bytes.saturating_mul(10_000) / total_cur;
++        let surge_thresh_bps = self
++            .cruise_loss_bps
++            .saturating_mul(2)
++            .max(self.cruise_loss_bps.saturating_add(300))
++            .max(250);
++        let loss_surge = self.loss_state.has_losses()
++            && self.mode == Mode::ProbeBw
++            && self.cruise_rounds_sampled >= 2
++            && cur_loss_bps > surge_thresh_bps;
++        let shallow_congestive = self.batch_ecn || (loss_surge && queue_nonzero);
++        let loss_cap_trigger = shallow_congestive || policer_loss;
 +
 +        self.max_bandwidth.end_acks(
 +            now,
@@ -2052,6 +2144,7 @@
 +            self.pacing_gain < GAIN_UNIT,
 +            high_loss,
 +            policer_loss,
++            shallow_congestive,
 +            self.min_rtt,
 +            self.last_rtt,
 +            self.rtt_var,
@@ -2061,12 +2154,30 @@
 +        let queue_inflated = !self.min_rtt.is_zero() && self.last_rtt > self.min_rtt + bloat_delta;
 +        let congestive_loss = self.batch_ecn || (high_loss && queue_inflated);
 +
++        if loss_cap_trigger {
++            self.probe_up_had_loss = true;
++            if self.last_hi_cut_round != self.round_count {
++                self.last_hi_cut_round = self.round_count;
++                let ref_inflight = in_flight.max(self.round_acked_bytes);
++                let cut = if self.inflight_hi == u64::MAX {
++                    ref_inflight.saturating_mul(85) / 100
++                } else {
++                    self.inflight_hi.min(ref_inflight).saturating_mul(85) / 100
++                };
++                self.inflight_hi = cut.max(self.min_cwnd);
++            }
++            if policer_loss && self.mode == Mode::Startup && self.acked_bytes >= self.init_cwnd {
++                self.is_at_full_bandwidth = true;
++            }
++        }
++
 +        self.update_recovery_state(is_round_start, congestive_loss);
  
          if self.mode == Mode::ProbeBw {
 -            self.update_gain_cycle_phase(now, in_flight);
 +            if !app_limited
 +                && !congestive_loss
++                && !loss_cap_trigger
 +                && !self.recovery_state.in_recovery()
 +                && self.prev_in_flight_count < self.min_cwnd
 +                && in_flight >= self.min_cwnd
@@ -2077,13 +2188,14 @@
 +                self.last_cycle_start = Some(now);
 +                self.probe_up_bw = self.max_bandwidth.get_estimate();
 +                self.probe_up_rounds = 0;
++                self.probe_up_had_loss = false;
 +            } else {
-+                self.update_gain_cycle_phase(now, in_flight, congestive_loss);
++                self.update_gain_cycle_phase(now, in_flight, congestive_loss || loss_cap_trigger);
 +            }
          }
  
          if is_round_start && !self.is_at_full_bandwidth {
-@@ -453,16 +516,15 @@
+@@ -453,16 +623,15 @@
          }
  
          self.maybe_exit_startup_or_drain(now, in_flight);
@@ -2101,7 +2213,7 @@
      }
  
      fn on_congestion_event(
-@@ -472,7 +534,11 @@
+@@ -472,7 +641,11 @@
          _is_persistent_congestion: bool,
          lost_bytes: u64,
      ) {
@@ -2114,7 +2226,7 @@
      }
  
      fn on_mtu_update(&mut self, new_mtu: u16) {
-@@ -491,6 +557,19 @@
+@@ -491,6 +664,19 @@
          self.cwnd
      }
  
@@ -2134,7 +2246,7 @@
      fn metrics(&self) -> ControllerMetrics {
          ControllerMetrics {
              congestion_window: self.window(),
-@@ -519,9 +598,6 @@
+@@ -519,9 +705,6 @@
  }
  
  impl BbrConfig {
@@ -2144,7 +2256,7 @@
      pub fn initial_window(&mut self, value: u64) -> &mut Self {
          self.initial_window = value;
          self
-@@ -557,26 +633,19 @@
+@@ -557,26 +740,19 @@
          round: u64,
          max_bandwidth: u64,
      ) -> u64 {
@@ -2176,7 +2288,7 @@
          let diff = self.aggregation_epoch_bytes - expected_bytes_acked;
          self.max_ack_height.update_max(round, diff);
          diff
-@@ -585,27 +654,16 @@
+@@ -585,27 +761,16 @@
  
  #[derive(Debug, Clone, Copy, Eq, PartialEq)]
  enum Mode {
@@ -2204,7 +2316,7 @@
      Growth,
  }
  
-@@ -633,19 +691,3 @@
+@@ -633,19 +798,3 @@
  fn calculate_min_window(current_mtu: u64) -> u64 {
      4 * current_mtu
  }
